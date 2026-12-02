@@ -3104,10 +3104,17 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
 static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const nvk_pipeline *p)
 {
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
-    if (!t || which > 1 || !nvmtl_enc78_on(NVMTL_E78_H3)) return nvmtl_snapshot_set_t(c, which, p->stex_hi[which], p->tbany ? p->tbm[which] : NULL);
+    if (which > 1) { c->skipped++; return VK_NULL_HANDLE; }
+    if (!nvmtl_enc78_on(NVMTL_E78_H3)) return nvmtl_snapshot_set_t(c, which, p->stex_hi[which], p->tbany ? p->tbm[which] : NULL);
     const uint64_t all[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
-    const uint64_t *pm = p->bmask_ok ? p->bmask : (p->gmask_ok && which < 2) ? p->gmask[which] : all;
+    const uint64_t *pm = p->bmask_ok ? p->bmask : p->gmask_ok ? p->gmask[which] : all;
     uint32_t hi = p->stex_hi[which];
+    if (!t) {
+        // A missing CPU binding table means all resources are unbound. The
+        // same reflected slots need dummy descriptors as in the cached path.
+        // In particular, a resource-free shader needs no GPU address table.
+        return nvmtl_snapshot_set_m(c, which, hi, pm, p->tbany ? p->tbm[which] : NULL);
+    }
     // A texture binding holds an image or, for a shader that reads a texel buffer there, a texel buffer (the layout's
     // descriptors are mutable). The last set can be bound again, or copied from, only by a pipeline that reads the same
     // bindings as texel buffers. WAS: any texel-buffer pipeline rebuilt its whole set for every draw (Sodium's terrain:
