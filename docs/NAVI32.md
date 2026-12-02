@@ -2064,6 +2064,8 @@ presented 300/300 frames in 0.17 s (1765.0 fps)
 WSI OK
 ```
 
+The November probe used process CPU time for the displayed FPS. The 300 completed submissions establish that presentation ran. For wall-clock throughput and composited pixel checks, use the [current WSI probe](BUILD.md#build-and-test-windowed-vulkan-on-navi-32).
+
 ### The measurement that settles it, and the one that did not
 
 `strings -a libvulkan_radeon.dylib | grep VK_EXT_metal_surface` finds the name in **both** builds - the string is

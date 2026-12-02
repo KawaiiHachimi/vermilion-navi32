@@ -192,7 +192,7 @@ gl: OpenGL over Metal on
 ~/gpu/metaltest            # 1 device, COMPUTE RESULT 4096/4096 correct
 ~/gpu/metalbench compute 3 64 128 128
 VKBENCH_DRIVER=/Library/GPUBundles/nvmtl/libvulkan_radeon.dylib ~/gpu/vkbench compute 3 64 128 128
-~/gpu/vkwsi /Library/GPUBundles/nvmtl/libvulkan_radeon.dylib   # WSI OK
+~/gpu/vkwsi /Library/GPUBundles/nvmtl/libvulkan_radeon_wsi.dylib   # app-facing ICD with VK_EXT_metal_surface
 sudo launchctl asuser $(id -u cool) sudo -u cool ~/gpu/apiprobe  # GL 4.1 / OpenCL on the GPU (needs a session)
 ```
 
