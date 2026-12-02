@@ -1573,6 +1573,10 @@ static BOOL nvmtl_region_fits(MTLRegion r, NSUInteger level, NSUInteger slice) {
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level {
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("getBytes: the region does not fit the copy path — REFUSED"); return; }
     if (level >= [self mipmapLevelCount]) { nvlog("getBytes: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
+    if ([self nvi]->mtl_type == 7) {
+        [self getBytes:bytes bytesPerRow:row bytesPerImage:0 fromRegion:region mipmapLevel:level slice:0];
+        return;
+    }
     [self nvmtlSurfaceIn];
     nvmtl_census("getBytes", (uint32_t)region.size.width, (uint32_t)region.size.height, _surf != NULL);
     if (nvmtl_vk_image_read_region_level_layer(_q, [self nvi], (uint8_t *)bytes, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
@@ -1588,11 +1592,17 @@ static BOOL nvmtl_region_fits(MTLRegion r, NSUInteger level, NSUInteger slice) {
         memcpy(bytes, src + _backOff + region.origin.x * _i.bpp, region.size.width * _i.bpp); return; }
     if (level >= [self mipmapLevelCount]) { nvlog("getBytes: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
     [self nvmtlSurfaceIn];
-    nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
-    NSUInteger per = img ? img : row * region.size.height; int rc = 0;
-    for (NSUInteger zi = 0; zi < nz && !rc; zi++)
-        rc = nvmtl_vk_image_read_region_level_layer(_q, im, (uint8_t *)bytes + zi * per, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
-                                                    (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, (uint32_t)(vol ? region.origin.z + zi : slice + _baseSlice));
+    nvk_image *im = [self nvi];
+    BOOL vol = im->mtl_type == 7;
+    int rc;
+    if (vol) {
+        rc = nvmtl_vk_transfer_volume(_q, im, NULL, bytes, row, img, level + _baseLevel,
+                                      region.origin.x, region.origin.y, region.origin.z,
+                                      region.size.width, region.size.height, region.size.depth);
+    } else {
+        rc = nvmtl_vk_image_read_region_level_layer(_q, im, bytes, row, region.origin.x, region.origin.y,
+                                                  region.size.width, region.size.height, level + _baseLevel, slice + _baseSlice);
+    }
     if (rc) nvlog("texture getBytes:slice: readback FAILED");
 }
 // CoreAnimation uploads only level 0 of the mipmapped texture it draws a Dock badge digit into and samples it trilinear,
@@ -1629,7 +1639,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("replaceRegion: the region does not fit the copy path — REFUSED"); return; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
-    if (region.size.depth > 1 || region.origin.z) { [self replaceRegion:region mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row * region.size.height]; return; }
+    if (region.size.depth > 1 || region.origin.z) { [self replaceRegion:region mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:0]; return; }
     { int was = nvtrace_scope([self nvi]->w, [self nvi]->h);
       if (nvmtl_trace_on()) { unsigned nz, nn; size_t valid = (size_t)region.size.width * [self nvi]->bpp; if (row && valid > row) valid = row;
         nvmtl_nonzero(bytes, row, valid, (uint32_t)region.size.height, &nz, &nn);
@@ -1654,12 +1664,18 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
         return; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
     if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, slice)) [self nvmtlSurfaceIn];
-    nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
-    if (!vol && (region.size.depth > 1 || region.origin.z)) { nvlog("replaceRegion:slice: depth %lu@z%lu on a non-3D texture — REFUSED", (unsigned long)region.size.depth, (unsigned long)region.origin.z); return; }
-    NSUInteger per = img ? img : row * region.size.height; int rc = 0;
-    for (NSUInteger zi = 0; zi < nz && !rc; zi++)
-        rc = nvmtl_vk_image_write_region_level_layer(_q, im, (const uint8_t *)bytes + zi * per, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
-                                                     (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, (uint32_t)(vol ? region.origin.z + zi : slice + _baseSlice));
+    nvk_image *im = [self nvi];
+    BOOL vol = im->mtl_type == 7;
+    int rc;
+    if (vol) {
+        rc = nvmtl_vk_transfer_volume(_q, im, bytes, NULL, row, img, level + _baseLevel,
+                                      region.origin.x, region.origin.y, region.origin.z,
+                                      region.size.width, region.size.height, region.size.depth);
+    } else {
+        if (region.size.depth > 1 || region.origin.z) { nvlog("replaceRegion:slice: invalid Z on a non-volume"); return; }
+        rc = nvmtl_vk_image_write_region_level_layer(_q, im, bytes, row, region.origin.x, region.origin.y,
+                                                  region.size.width, region.size.height, level + _baseLevel, slice + _baseSlice);
+    }
     if (rc) nvlog("replaceRegion:slice: upload FAILED");
     else { [self nvmtlSurfaceOut]; if (!vol) nvmtl_mip_autofill(self, bytes, row, region, level); }
 }

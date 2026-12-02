@@ -6688,11 +6688,13 @@ int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_byte
     return 0;
 }
 
+static uint32_t nvmtl_vk_view_layers_of(const nvk_image *img) { return img->mtl_type == 7 ? 1u : (img->layers ? img->layers : 1u); }
+static inline uint32_t nvmtl_lvl(uint32_t d, uint32_t l) { d >>= l; return d ? d : 1; }
 static void img_to(nvk_cmdbuf *c, nvk_image *img, VkImageLayout to,
                    VkAccessFlags srcA, VkAccessFlags dstA, VkPipelineStageFlags srcS, VkPipelineStageFlags dstS)
 {
     if ((VkImageLayout)img->layout == to) return;
-    VkImageSubresourceRange r = { nvmtl_barrier_aspect(img), 0, img->mips ? img->mips : 1, 0, img->layers ? img->layers : 1 };
+    VkImageSubresourceRange r = { nvmtl_barrier_aspect(img), 0, img->mips ? img->mips : 1, 0, nvmtl_vk_view_layers_of(img) };
     VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, srcA, dstA,
         (VkImageLayout)img->layout, to, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, r };
     nvmtl_sample_pattern pattern = c->sample_pattern;
@@ -6866,6 +6868,86 @@ int nvmtl_vk_image_read_region_level_layer(nvk_queue *q, nvk_image *img, void *d
     if (nvmtl_vk_submit_wait(&c)) return -1;
     const uint8_t *src = (const uint8_t *)stage.map;
     for (uint32_t r = 0; r < rows; r++) memcpy((uint8_t *)dst + (size_t)r * row_bytes, src + (size_t)r * cols * bpp, (size_t)cols * bpp);
+    return 0;
+}
+
+// A volume is one Vulkan subresource. Pack CPU rows into bounded staging batches
+// and copy the Z extent in one command instead of waiting on a fence per plane.
+static void nvmtl_copy_rows(uint8_t *dst, size_t dst_pitch, const uint8_t *src, size_t src_pitch,
+                            size_t row_size, uint32_t rows)
+{
+    if (src_pitch == row_size && dst_pitch == row_size) {
+        memcpy(dst, src, row_size * rows);
+        return;
+    }
+    for (uint32_t y = 0; y < rows; ++y)
+        memcpy(dst + y * dst_pitch, src + y * src_pitch, row_size);
+}
+
+int nvmtl_vk_transfer_volume(nvk_queue *q, nvk_image *img, const void *src, void *dst,
+                             size_t row_pitch, size_t image_pitch, uint32_t level,
+                             uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t depth)
+{
+    if (((src == NULL) == (dst == NULL)) || !nvmtl_buffer_copy_image_valid("volume transfer", img) || img->mtl_type != 7 ||
+        level >= 32 || level >= img->mips || !w || !h || !depth) return -1;
+    uint32_t lw = nvmtl_lvl(img->w, level), lh = nvmtl_lvl(img->h, level), ld = nvmtl_lvl(img->layers, level);
+    if (x > lw || w > lw - x || y > lh || h > lh - y || z > ld || depth > ld - z) return -1;
+    uint32_t bw = img->bw ? img->bw : 1, bh = img->bh ? img->bh : 1;
+    if (x % bw || y % bh || (w % bw && x + w != lw) || (h % bh && y + h != lh)) return -1;
+    size_t row_size = (size_t)nvmtl_blocks(w, bw) * (img->bpp ? img->bpp : 4);
+    uint32_t rows = nvmtl_blocks(h, bh);
+    if (row_pitch < row_size || row_pitch > SIZE_MAX / rows) return -1;
+    size_t plane_size = row_size * rows;
+    if (!image_pitch) image_pitch = row_pitch * rows;
+    size_t last_row_end = (rows - 1) * row_pitch + row_size;
+    if (depth > 1 && (image_pitch < last_row_end || image_pitch > (SIZE_MAX - last_row_end) / (depth - 1))) return -1;
+
+    if (src && nvmtl_async_tex_upload()) {
+        for (uint32_t i = 0; i < depth; ++i)
+            if (nvmtl_vk_image_write_region_level_layer(q, img, (const uint8_t *)src + i * image_pitch,
+                                                        row_pitch, x, y, w, h, level, z + i)) return -1;
+        return 0;
+    }
+    nvmtl_vk_image_upload_barrier(img);
+    size_t capacity = (8u << 20) / plane_size;
+    uint32_t batch = capacity < depth ? (uint32_t)capacity : depth;
+    if (!batch) batch = 1;
+    nvk_buffer stage;
+    while (nvmtl_vk_stage(q, plane_size * batch, &stage)) {
+        if (batch == 1) return -1;
+        batch /= 2;
+    }
+    for (uint32_t first = 0; first < depth; ) {
+        uint32_t n = batch < depth - first ? batch : depth - first;
+        nvk_cmdbuf c;
+        if (nvmtl_vk_cmd_begin(q, &c)) return -1;
+        VkBufferImageCopy copy = { 0, 0, 0, {nvmtl_copy_aspect(img), level, 0, 1},
+                                   {(int32_t)x, (int32_t)y, (int32_t)(z + first)}, {w, h, n} };
+        if (src) {
+            for (uint32_t i = 0; i < n; ++i)
+                nvmtl_copy_rows((uint8_t *)stage.map + i * plane_size, row_size,
+                                (const uint8_t *)src + (first + i) * image_pitch, row_pitch, row_size, rows);
+            // A previous blit may have left the image in TRANSFER_DST. A
+            // matching layout still needs an ordering dependency before writing.
+            if (img->layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) nvmtl_vk_cmd_barrier(&c);
+            img_to(&c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT,
+                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            pvkCmdCopyBufferToImage(c.cb, stage.buf, img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            img_to(&c, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        } else {
+            img_to(&c, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT,
+                   VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            pvkCmdCopyImageToBuffer(c.cb, img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage.buf, 1, &copy);
+        }
+        if (nvmtl_vk_submit_wait(&c)) return -1;
+        if (dst) {
+            for (uint32_t i = 0; i < n; ++i)
+                nvmtl_copy_rows((uint8_t *)dst + (first + i) * image_pitch, row_pitch,
+                                (const uint8_t *)stage.map + i * plane_size, row_size, row_size, rows);
+        }
+        first += n;
+    }
     return 0;
 }
 
@@ -7104,7 +7186,6 @@ static VkImageViewType nvmtl_vk_view_type_of(const nvk_image *img) {
     switch (img->mtl_type) { case 0: return VK_IMAGE_VIEW_TYPE_1D; case 1: return VK_IMAGE_VIEW_TYPE_1D_ARRAY; case 3: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
         case 5: return VK_IMAGE_VIEW_TYPE_CUBE; case 6: return VK_IMAGE_VIEW_TYPE_CUBE_ARRAY; case 7: return VK_IMAGE_VIEW_TYPE_3D; default: return VK_IMAGE_VIEW_TYPE_2D; }
 }
-static uint32_t nvmtl_vk_view_layers_of(const nvk_image *img) { return img->mtl_type == 7 ? 1u : (img->layers ? img->layers : 1u); }
 int nvmtl_vk_image_view_create_ex(nvk_image *img, uint32_t vkfmt, int a8, uint32_t baseLevel, uint32_t levelCount, void **out_view)
 {
     if (nvmtl_vk_init()) return -1;
@@ -7589,7 +7670,6 @@ int nvmtl_vk_cmd_copy_image(nvk_cmdbuf *c, nvk_image *src, uint32_t sx, uint32_t
     return nvmtl_vk_cmd_copy_image_sub(c, src, 0, 0, sx, sy, dst, 0, 0, dx, dy, w, h);
 }
 
-static inline uint32_t nvmtl_lvl(uint32_t d, uint32_t l) { d >>= l; return d ? d : 1; }
 int nvmtl_vk_cmd_copy_buffer_to_image_layer(nvk_cmdbuf *c, nvk_buffer *b, size_t off, uint32_t row_bytes,
                                   nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t layer)
 { return nvmtl_vk_cmd_copy_buffer_to_image_level_layer(c, b, off, row_bytes, img, x, y, w, h, 0, layer); }
