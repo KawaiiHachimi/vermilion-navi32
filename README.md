@@ -21,6 +21,8 @@ WindowServer opens the displays.
 > state in **[docs/NAVI32-STATUS.md](docs/NAVI32-STATUS.md)**, and a clean-install runbook in
 > **[docs/NAVI32-INSTALL.md](docs/NAVI32-INSTALL.md)**. The 7900 XT/XTX path below is untouched by this branch.
 >
+> The [December 2 RX 7800 XT results](.agents/findings/2026-12-02-navi32-graphics-build.md) cover batched 3D transfers, complete mip/slice copies, Core Image drawables and residency sets. See the [build guide](docs/BUILD.md) for the paired kext build and release bundle staging.
+>
 > **This fork ([ownback/vermilion-xtx](https://github.com/ownback/vermilion-xtx)) adds RX 7900 XTX support** (revision `0xC8`,
 > one 2560x1440 DisplayPort monitor). **The RX 7900 XT keeps working:** XTX values are added next to the XT's and
 > chosen by what the hardware reports, never in place of them. On the XTX machine
