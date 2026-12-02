@@ -8288,22 +8288,23 @@ int nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align)
     *out_size = (size_t)mr.size; *out_align = (size_t)(mr.alignment ? mr.alignment : 256);
     return 0;
 }
-static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
+static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, uint32_t samples, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
 {
     if (nvmtl_vk_init()) return -1;
     if (!mips) mips = 1;
+    if (!samples) samples = 1;
     if (!layers) layers = 1;
     uint32_t qbw = 1, qbh = 1, qbb = 0; int compressed = nvmtl_vk_format_block(vkfmt, &qbw, &qbh, &qbb);
-    storage = storage && !depth_attachment && !compressed && nvmtl_vk_format_is_storage(vkfmt);
-    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, (!depth_attachment && (mtl_type == 5 || mtl_type == 6)) ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, (!depth_attachment && mtl_type == 7) ? VK_IMAGE_TYPE_3D : (!depth_attachment && mtl_type < 2) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,
-        (VkFormat)vkfmt, { w, h, (!depth_attachment && mtl_type == 7) ? layers : 1 }, depth_attachment ? 1 : mips, (depth_attachment || mtl_type == 7) ? 1 : layers, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+    storage = storage && samples == 1 && !depth_attachment && !compressed && nvmtl_vk_format_is_storage(vkfmt);
+    VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, (mtl_type == 5 || mtl_type == 6) ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, (!depth_attachment && mtl_type == 7) ? VK_IMAGE_TYPE_3D : (!depth_attachment && mtl_type < 2) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,
+        (VkFormat)vkfmt, { w, h, (!depth_attachment && mtl_type == 7) ? layers : 1 }, mips, mtl_type == 7 ? 1 : layers, (VkSampleCountFlagBits)samples, VK_IMAGE_TILING_OPTIMAL,
         depth_attachment ? NVMTL_DEPTH_USAGE
                          : ((compressed ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                             VK_IMAGE_USAGE_SAMPLED_BIT | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0)),
         VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
     VkImage im = VK_NULL_HANDLE;
     if (!depth_attachment) ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-    if (!depth_attachment && nvmtl_vk_cube_compat(mtl_type, w, h, layers))
+    if (!depth_attachment && samples == 1 && nvmtl_vk_cube_compat(mtl_type, w, h, layers))
         ici.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (!depth_attachment && ici.imageType == VK_IMAGE_TYPE_3D && (ici.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
         && nvmtl_vk_3d_slice_ok(ici.format, ici.usage))
@@ -8316,7 +8317,7 @@ static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t v
 
 typedef struct {
     VkDevice dev;
-    uint32_t key[8];
+    uint32_t key[9];
     size_t size, align;
     int valid;
 } nvmtl_sizequery_entry;
@@ -8324,10 +8325,10 @@ static nvmtl_sizequery_entry nvmtl_sizequeries[256];
 static unsigned nvmtl_sizequery_next;
 static pthread_mutex_t nvmtl_sizequery_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic unsigned long g_sq_hit, g_sq_miss;
-int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
+int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, uint32_t samples, int depth_attachment, int storage, size_t *out_size, size_t *out_align)
 {
     if (nvmtl_vk_init()) return -1;
-    const uint32_t key[8] = {w, h, vkfmt, mips, mtl_type, layers,
+    const uint32_t key[9] = {w, h, vkfmt, mips, mtl_type, layers, samples,
                             (uint32_t)depth_attachment, (uint32_t)storage};
     const char *disable = getenv("NVMTL_NO_SIZEQUERY_CACHE");
     const int enabled = !(disable && disable[0] && disable[0] != '0');
@@ -8346,7 +8347,7 @@ int nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t m
         pthread_mutex_unlock(&nvmtl_sizequery_lock);
     }
     const int rc = nvmtl_vk_image_size_align_uncached(w, h, vkfmt, mips, mtl_type,
-                      layers, depth_attachment, storage, out_size, out_align);
+                      layers, samples, depth_attachment, storage, out_size, out_align);
     unsigned long mn = ++g_sq_miss;
     if (!(mn & (mn - 1))) nvlog("sizequery: %s %ux%u fmt %u rc %d [%lu hit, %lu miss]", enabled ? "miss" : "OFF", w, h, vkfmt, rc, (unsigned long)g_sq_hit, mn);
     if (!rc && enabled) {

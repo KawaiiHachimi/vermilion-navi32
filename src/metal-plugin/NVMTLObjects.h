@@ -175,8 +175,7 @@ extern id gNVMTLMainDevice;
   MTLStorageMode _storage; MTLCPUCacheMode _cache; NSString *_label;
   nvk_heap _hm; MTLHeapType _type;
 }
-- (void)nvmtlReleaseSubAllocation:(NSUInteger)bytes;
-- (void)nvmtlGiveRange:(NSUInteger)off length:(NSUInteger)len;
+- (void)nvmtlReturnRange:(NSUInteger)off length:(NSUInteger)len placed:(BOOL)placed;
 @end
 @interface NVMTLComputePipelineState : NSObject <MTLComputePipelineState> { @public nvk_pipeline _p; NVMTLFunction *_function; NSMutableDictionary *_samplerVariants;
     BOOL _icb;
@@ -314,7 +313,7 @@ NSUInteger nvmtl_air_max_tg(NVMTLFunction *fn);
 @interface NVMTLTexture () { @public uint32_t _purge; } @end
 @interface NVMTLHeap () { @public uint32_t _purge; } @end
 #include <os/lock.h>
-@interface NVMTLHeap () { @public NSUInteger *_fr; uint32_t _nfr, _cfr; os_unfair_lock _fl; BOOL _backed; } @end
+@interface NVMTLHeap () { @public NSUInteger *_fr; uint32_t _nfr, _cfr, _leases; os_unfair_lock _fl; BOOL _backed; } @end
 @interface NVMTLBuffer () { @public BOOL _subPlaced; } @end
 typedef struct { nvk_image img; uint32_t key[12]; NSUInteger off, len; } nvmtl_park_t;
 @interface NVMTLTexture () { @public BOOL _subPlaced, _parkable; uint32_t _pkey[12]; NSUInteger _pkLen; } @end
@@ -327,7 +326,7 @@ typedef struct { nvk_image img; uint32_t key[12]; NSUInteger off, len; } nvmtl_p
 // _hostBuf / _planeHost from it and do not destroy them)
 @interface NVMTLTexture () { @public id _planeHostRef; } @end
 static void nvmtl_heap_park(NVMTLHeap *h, nvk_image *img, const uint32_t *key, NSUInteger off, NSUInteger len);
-void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared);
+bool nvmtl_heap_init_auto(NVMTLHeap *h, bool wantBacking);
 @interface NVMTLIndirectCommandBuffer () { @public uint32_t _purge; } @end
 static inline MTLPurgeableState nvmtl_purge(uint32_t *st, MTLPurgeableState s) {
     if (s < MTLPurgeableStateKeepCurrent || s > MTLPurgeableStateEmpty) {
