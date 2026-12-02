@@ -5,5 +5,5 @@
 # Not signed, like metaltest.
 . "$(dirname "$0")/lib.sh"
 xcrun clang -arch x86_64 -mmacosx-version-min=26.0 -fobjc-arc -O2 $PFX -o "$OUT/metalbench" "$ROOT/tools/metaltest/metalbench.m" \
-  -framework Foundation -framework Metal
+  -framework Foundation -framework Metal -framework IOKit
 homecheck "$OUT/metalbench"; echo "built $OUT/metalbench"

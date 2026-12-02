@@ -23,6 +23,8 @@
 // frame (average, median, 99th percentile, longest) and, where the driver reports them, the GPU time per frame.
 // Exit codes: 0 ok, 1 no Metal device, 2 shader compile failed, 3 pipeline failed, 4 GPU error.
 // Build: scripts/build/metalbench.sh.
+// Set VERMILION_BENCH_PLUGIN to compare a specific executable without replacing the system bundle.
+#import "../../tests/plugin/test_metal_device.h"
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include <mach/mach_time.h>
@@ -94,9 +96,14 @@ int main(int argc, char **argv) {
     if (isSubmit) { W = argc > 4 ? W : 16; H = argc > 5 ? H : 16; }
 
     id<MTLDevice> dev = nil;
-    for (id<MTLDevice> d in MTLCopyAllDevices())
-      if ([d.name containsString:@"Radeon"] || [d.name containsString:@"7900"]) dev = d;
-    if (!dev) dev = MTLCreateSystemDefaultDevice();
+    const char *plugin = getenv("VERMILION_BENCH_PLUGIN");
+    if (plugin && *plugin) {
+      dev = openDevice(plugin);
+    } else {
+      for (id<MTLDevice> d in MTLCopyAllDevices())
+        if ([d.name containsString:@"Radeon"] || [d.name containsString:@"7900"]) dev = d;
+      if (!dev) dev = MTLCreateSystemDefaultDevice();
+    }
     if (!dev) { fprintf(stderr, "NO METAL DEVICE\n"); return 1; }
     if (isBw)
       printf("device: %s; mode bandwidth, 2 x %llu MiB buffers, %.0f s\n", dev.name.UTF8String,
