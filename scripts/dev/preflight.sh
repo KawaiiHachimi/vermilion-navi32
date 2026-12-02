@@ -51,7 +51,9 @@ fi
 
 if [ "$MODE" = --opencore ]; then
   libs=$(python3 -I -c 'import plistlib,sys; print("\n".join(sorted(plistlib.load(open(sys.argv[1],"rb")).get("OSBundleLibraries",{}))))' "$INFO")
-  bootkc=$(kmutil inspect -B /System/Library/KernelCollections/BootKernelExtensions.kc --no-header 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i ~ /^com\.|^as\.|^org\./) print $i}' | sort -u)
+  # Inspect the target's Intel KC even when the build machine is Apple Silicon.
+  kc_path=${BOOT_KC:-/System/Library/KernelCollections/BootKernelExtensions.kc}
+  bootkc=$(kmutil inspect -a x86_64 -B "$kc_path" --no-header 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i ~ /^com\.|^as\.|^org\./) print $i}' | sort -u)
   ockexts=""
   for d in "${OC_KEXTS:-/Volumes/EFI/EFI/OC/Kexts}" "$ROOT/build/efi/EFI/OC/Kexts"; do
     [ -d "$d" ] || continue
@@ -60,7 +62,7 @@ if [ "$MODE" = --opencore ]; then
     done
   done
   if [ -z "$bootkc" ]; then
-    skip "boot-KC rule: could not read BootKernelExtensions.kc"
+    skip "boot-KC rule: could not read x86_64 kernel collection $kc_path"
   else
     kcbad=0
     for l in $libs; do

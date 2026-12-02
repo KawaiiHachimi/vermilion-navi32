@@ -60,3 +60,5 @@ bash tests/mock/phxctl_serve_test.sh
 The mutation runners (`*_mut.sh`, `hotplug0_mut.py`) check that the suites catch broken variants; see
 [`../tests/mock/README.md`](../tests/mock/README.md). `p0prefetch_test.sh` needs a register dump of the target
 (`P0PF_DUMP`) and is skipped without one.
+
+For a cross-build, set `BOOT_KC` to the target machine’s `BootKernelExtensions.kc` when running `scripts/dev/preflight.sh <bundle> --opencore`. Set `LINKGATE_EXPORTS` to the symbol lists from that same system. The version check uses `fork/main` when available and otherwise the branch’s configured upstream. Use `PREFLIGHT_BASE` to select a different release baseline.
