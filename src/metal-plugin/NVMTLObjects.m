@@ -5139,6 +5139,20 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
     MTLTextureType type = t.textureType;
     return type == MTLTextureTypeCube ? 6 : type == MTLTextureTypeCubeArray ? t.arrayLength * 6 : t.arrayLength;
 }
+// The whole-texture blit starts at the mip whose dimensions match the other texture's level zero.
+static NSUInteger nvmtl_matching_blit_level(id<MTLTexture> texture, id<MTLTexture> target) {
+    NSUInteger w = texture.width, h = texture.height, d = texture.depth;
+    const NSUInteger tw = target.width, th = target.height, td = target.depth;
+    const NSUInteger levels = texture.mipmapLevelCount;
+    for (NSUInteger level = 0; level < levels; level++) {
+        if (w == tw && h == th && d == td) return level;
+        if (w < tw || h < th || d < td) break;
+        w = MAX((NSUInteger)1, w >> 1);
+        h = MAX((NSUInteger)1, h >> 1);
+        d = MAX((NSUInteger)1, d >> 1);
+    }
+    return NSNotFound;
+}
 @implementation NVMTLBlitCommandEncoder
 - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)dst
@@ -5245,11 +5259,16 @@ static NSUInteger nvmtl_texture_slice_count(NVMTLTexture *t) {
 }
 - (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {}
 - (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst {
-    NVMTLTexture *s = (NVMTLTexture *)src;
-    if (!s) { nvlog("blit copyFromTexture:toTexture: nil"); return; }
-    [self copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(s.width, s.height, s.textureType == MTLTextureType3D ? s.depth : 1) toTexture:dst
-         destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    NVMTLTexture *s = (NVMTLTexture *)src, *d = (NVMTLTexture *)dst;
+    if (!s || !d) { nvlog("blit copyFromTexture:toTexture: nil"); return; }
+    NSUInteger sl = nvmtl_matching_blit_level(s, d), dl = 0;
+    if (sl == NSNotFound) {
+        sl = 0; dl = nvmtl_matching_blit_level(d, s);
+        if (dl == NSNotFound) { nvlog("blit whole texture: no matching mip dimensions"); return; }
+    }
+    [self copyFromTexture:s sourceSlice:0 sourceLevel:sl toTexture:d destinationSlice:0 destinationLevel:dl
+               sliceCount:MIN(nvmtl_texture_slice_count(s), nvmtl_texture_slice_count(d))
+               levelCount:MIN(s.mipmapLevelCount - sl, d.mipmapLevelCount - dl)];
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row
    sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
