@@ -14,22 +14,22 @@ Throughout: `G=~/gpu` is the desktop user's tool directory, `ASIC=navi32` for ev
 | Xcode command line tools | building kext, tools, translator | `xcode-select -p` |
 | Vulkan-Headers | the Metal plugin's build | `ls $VULKAN_HEADERS/vulkan/vulkan_core.h` |
 
-## 1. Build and install the boot kext
+## 1. Build both kexts and install the boot kext
 
 ```sh
-cd <repo>
-export MKSDK=<MacKernelSDK>
-ASIC=navi32 sh scripts/build/kext.sh
+cd /path/to/vermilion-navi32
+MKSDK=/path/to/MacKernelSDK ASIC=navi32 python3 scripts/build/kexts.py
 ```
+
+Both bundles are in `build/`. The boot build uses the local generated `phx_c3_image.inc` or generates its firmware input from `dcn_3_2_0_dmcub.bin` in `PHX_FW` (default `~/gpu/fw/navi32`).
 
 Copy `build/VermilionBoot.kext` to `EFI/OC/Kexts/`, `chown -R root:wheel`, `chmod 755`, `sync`, reboot. Prove it:
 `ioreg -l | grep phx-build` reports the build number, and after a squat boot `ioreg -rc PhxFBSquatter` is non-empty
 until the desktop is up.
 
-## 2. Build and install the accelerator (AuxKC, not the file!)
+## 2. Install the accelerator in the Auxiliary Kernel Collection
 
 ```sh
-ASIC=navi32 sh scripts/build/accel.sh
 sudo cp -R build/VermilionAccel.kext /Library/Extensions/
 sudo kmutil install --volume-root / --update-all     # rebuilds the AuxKC
 sudo reboot

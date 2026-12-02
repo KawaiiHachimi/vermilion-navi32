@@ -10,9 +10,9 @@ Dependencies may sit in `deps/`, which git ignores: `deps/MacKernelSDK` (pass it
 
 | Script | Builds | Needs |
 |---|---|---|
-| `kext.sh` (`ASIC=navi32` for the RX 7800 XT / RX 7700 XT, see [NAVI32.md](NAVI32.md)) | `VermilionBoot.kext` |
-| `accel.sh` (the same `ASIC` as `kext.sh`: they must agree on the pipe index) | `VermilionAccel.kext` | `MKSDK` (https://github.com/acidanthera/MacKernelSDK), the firmware of [FIRMWARE.md](FIRMWARE.md) (`PHX_FW`, default `~/gpu/fw/navi31`) for the generated `phx_c3_image.inc` |
-| `accel.sh` | `VermilionAccel.kext` (ad-hoc signed) | `MKSDK`; optional link gate with export lists from `linkgate_exports.sh` (needs `ipsw` and the target's KernelCollections) |
+| `kexts.py` | `VermilionBoot.kext` and `VermilionAccel.kext` with matching board flags | `MKSDK` and the boot firmware input below |
+| `kext.sh` | `VermilionBoot.kext` only | `MKSDK` and the boot firmware input below |
+| `accel.sh` | `VermilionAccel.kext` only (ad-hoc signed) | `MKSDK`. Export lists from `linkgate_exports.sh` enable the optional accelerator link check. |
 | `plugin.sh` | `NVMTLDriver` (Metal plugin, ad-hoc signed), or a complete staged bundle with `--stage-bundle` | `VULKAN_HEADERS` (Vulkan-Headers include dir) |
 | `translator.sh` | `libnvmtl_translate.dylib` (shader translator, x86_64, ad-hoc signed) | Rust 1.87+ (`cargo`) with the `x86_64-apple-darwin` target; network for the first crate fetch (or `CARGO_NET_OFFLINE=true` with a filled cache); `TRANSLATOR_TEST=1` runs the wrapper tests ([`../src/translator/README.md`](../src/translator/README.md)) |
 | `radv.sh apply` / `radv.sh` | `libvulkan_radeon.dylib` (`RADV_PLATFORMS=macos`: the app-facing build with the Metal window surface, patch 0020, in its own build dir) | `MESA_DIR` = Mesa checkout at f5cb8ee0; meson, ninja, glslangValidator, python3 with mako, pyyaml, markupsafe, packaging |
@@ -24,6 +24,16 @@ Dependencies may sit in `deps/`, which git ignores: `deps/MacKernelSDK` (pass it
 
 Plugins, dylibs and kexts must be ad-hoc signed (`codesign -fs -`): WindowServer falls back to the firmware
 framebuffer with an unsigned plugin. The scripts do it.
+
+## Build the boot and accelerator kexts
+
+```sh
+MKSDK=/path/to/MacKernelSDK ASIC=navi32 python3 scripts/build/kexts.py
+```
+
+`ASIC=navi32` selects the RX 7800 XT / RX 7700 XT board configuration. The default is `navi31`. Both components use the same `PHX_PIPE_DIG` and `PHX_PIPE_HPD` overrides. The boot kext also accepts `PHX_PIPE_OTG`.
+
+The boot build uses `src/vermilion-boot/phx_c3_image.inc` when present. Otherwise it generates a temporary header from `$PHX_FW/dcn_3_2_0_dmcub.bin`. The firmware directory defaults to `~/gpu/fw/$ASIC`. Completed bundles go to `build/`, or `VERMILION_OUT`. Both builds and any configured link check finish before a paired build updates its outputs.
 
 ## Stage a release Metal plugin
 
