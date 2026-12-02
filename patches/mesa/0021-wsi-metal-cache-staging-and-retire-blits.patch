@@ -1,0 +1,420 @@
+From ea472983890c11df6fadc697794e372d5cf987fd Mon Sep 17 00:00:00 2001
+From: Vermilion contributors <vermilion@example.invalid>
+Date: Thu, 3 Dec 2026 03:41:08 +0800
+Subject: [PATCH] wsi/metal: cache per-image staging and retire Metal reads
+ before reuse
+
+Create the Metal buffer for a staging mapping on first use. Use the layer device, wait on its completion group before reclaiming an image, and drain before unmapping Vulkan memory. Reserve image slots across in-flight presents, including the timeout, release and failure paths. Honor the Vulkan copy fence result before handing completed pixels to the next consumer.
+---
+ src/vulkan/wsi/wsi_common.c             |   6 +-
+ src/vulkan/wsi/wsi_common_metal.c       |  93 +++++++++++++----
+ src/vulkan/wsi/wsi_common_metal_layer.h |  20 +++-
+ src/vulkan/wsi/wsi_common_metal_layer.m | 131 +++++++++++++++++++-----
+ 4 files changed, 202 insertions(+), 48 deletions(-)
+
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 7ba1bbcb6d8..0ef5b5e0d10 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2880,8 +2880,10 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+       }
+
+       if (wsi->sw) {
+-         wsi->WaitForFences(vk_device_to_handle(dev),
+-                            1, &swapchain->fences[image_index], true, ~0ull);
++         results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
++                                         1, &swapchain->fences[image_index], true, ~0ull);
++         if (results[i] != VK_SUCCESS)
++            continue;
+       }
+
+       const VkPresentRegionKHR *region = NULL;
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 54542c60c38..b526d7fd263 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -337,6 +337,8 @@ wsi_metal_surface_get_present_rectangles(VkIcdSurfaceBase *surface,
+ struct wsi_metal_image {
+    struct wsi_image base;
+    CAMetalDrawable *drawable;
++   struct wsi_metal_blit_image *blit_image;
++   uint32_t slot_in_use;
+ };
+
+ struct wsi_metal_present_info {
+@@ -606,8 +608,37 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+       /* Try to acquire an drawable. Unfortunately we might block for up to 1 second. */
+       CAMetalDrawable *drawable = wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
+       if (drawable) {
+-         uint32_t i = (chain->current_image_index++) % chain->base.image_count;
++         uint32_t i = chain->current_image_index;
+          struct wsi_metal_image *image = &chain->images[i];
++         /* A different presenting queue may still own the slot. CA drawables
++          * and Vulkan image indices are not necessarily released in order. */
++         uint32_t n = 0;
++         while (p_atomic_cmpxchg(&image->slot_in_use, 0u, 1u) != 0u) {
++            if (++n == chain->base.image_count) {
++               wsi_metal_release_drawable(drawable);
++               thrd_yield();
++               goto check_timeout;
++            }
++            i = (i + 1) % chain->base.image_count;
++            image = &chain->images[i];
++         }
++
++         // The Vulkan present fence covers the copy into staging. Metal's
++         // asynchronous blit is a separate reader of the same mapping.
++         uint64_t remaining = info->timeout;
++         if (image->blit_image && remaining != UINT64_MAX) {
++            struct timespec now, delta;
++            clock_gettime(CLOCK_MONOTONIC, &now);
++            timespec_sub_saturate(&delta, &end_time, &now);
++            remaining = timespec_to_nsec(&delta);
++         }
++         VkResult result = wsi_metal_wait_blit_image(image->blit_image, remaining);
++         if (result != VK_SUCCESS) {
++            wsi_metal_release_drawable(drawable);
++            p_atomic_set(&image->slot_in_use, 0u);
++            return result == VK_TIMEOUT && !info->timeout ? VK_NOT_READY : result;
++         }
++         chain->current_image_index = (i + 1) % chain->base.image_count;
+          *image_index = i;
+          image->drawable = drawable;
+          if (!wsi_chain->wsi->sw) {
+@@ -622,9 +653,10 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+
+       /* Check for timeout. */
+       struct timespec current_time;
++check_timeout:
+       clock_gettime(CLOCK_MONOTONIC, &current_time);
+-      if (timespec_after(&current_time, &end_time))
+-         return VK_NOT_READY;
++      if (!info->timeout || timespec_after(&current_time, &end_time))
++         return info->timeout ? VK_TIMEOUT : VK_NOT_READY;
+    }
+ }
+
+@@ -656,6 +688,7 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
+          wsi_metal_release_drawable(image->drawable);
+          image->drawable = NULL;
+       }
++      p_atomic_set(&image->slot_in_use, 0u);
+    }
+
+    return VK_SUCCESS;
+@@ -698,24 +731,39 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+
+    struct wsi_metal_image *image = &chain->images[image_index];
+
+-   if (present_id && wsi_chain->present_wait_enabled) {
++   if (!wsi_chain->present_wait_enabled)
++      present_id = 0;
++   if (present_id)
+       wsi_metal_retain_present_info(chain->present_info);
+-      wsi_metal_layer_add_presented_handler(
+-         image->drawable, wsi_metal_present_complete, chain->present_info,
+-         present_id);
+-   }
+
+    if (wsi_chain->wsi->sw) {
+-      wsi_metal_layer_blit_and_present(chain->blit_context,
+-         &image->drawable,
+-         image->base.cpu_map,
+-         chain->extent.width, chain->extent.height,
+-         image->base.row_pitches[0]);
++      if (!image->blit_image) {
++         image->blit_image = wsi_metal_create_blit_image(chain->blit_context,
++            image->base.cpu_map, image->base.sizes[0], (size_t)image->base.row_pitches[0] * chain->extent.height);
++      }
++      VkResult result = !image->blit_image ? VK_ERROR_OUT_OF_HOST_MEMORY :
++         wsi_metal_layer_blit_and_present(chain->blit_context,
++         &image->drawable, image->blit_image,
++         chain->extent.width, chain->extent.height, image->base.row_pitches[0],
++         wsi_metal_present_complete, chain->present_info, present_id);
++      if (result != VK_SUCCESS) {
++         if (present_id)
++            wsi_metal_release_present_info(chain->present_info);
++         /* The common present path has already released the Vulkan image. */
++         wsi_metal_release_drawable(image->drawable);
++         image->drawable = NULL;
++         p_atomic_set(&image->slot_in_use, 0u);
++         return result;
++      }
+    } else {
++      if (present_id)
++         wsi_metal_layer_add_presented_handler(image->drawable, wsi_metal_present_complete,
++                                               chain->present_info, present_id);
+       /* Blit is already recorded, just present now */
+       wsi_metal_layer_present(&image->drawable);
+    }
+
++   p_atomic_set(&image->slot_in_use, 0u);
+    uint32_t width = 0u, height = 0u;
+    wsi_metal_layer_size(chain->surface->pLayer, &width, &height);
+    bool is_optimal = (width == chain->extent.width && height == chain->extent.height);
+@@ -852,8 +900,8 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+          image->drawable = NULL;
+       }
+
+-      if (image != VK_NULL_HANDLE)
+-         wsi_metal_destroy_image(chain, image);
++      wsi_metal_destroy_blit_image(image->blit_image);
++      wsi_metal_destroy_image(chain, image);
+    }
+
+    if (chain->base.wsi->sw)
+@@ -964,6 +1012,13 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    }
+
+    uint32_t created_image_count = 0;
++   if (is_sw_driver) {
++      chain->blit_context = wsi_create_metal_layer_blit_context(metal_surface->pLayer);
++      if (!chain->blit_context) {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++         goto fail_init_images;
++      }
++   }
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       result = wsi_metal_create_image(chain, &chain->base.image_info,
+                                       &chain->images[i]);
+@@ -974,16 +1029,16 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       created_image_count++;
+    }
+
+-   if (is_sw_driver)
+-      chain->blit_context = wsi_create_metal_layer_blit_context();
+-
+    *swapchain_out = &chain->base;
+
+    return VK_SUCCESS;
+
+ fail_init_images:
+-   for (uint32_t i = 0; i < created_image_count; i++)
++   for (uint32_t i = 0; i < created_image_count; i++) {
++      wsi_metal_destroy_blit_image(chain->images[i].blit_image);
+       wsi_metal_destroy_image(chain, &chain->images[i]);
++   }
++   wsi_destroy_metal_layer_blit_context(chain->blit_context);
+
+    wsi_metal_release_present_info(chain->present_info);
+
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
+index f98fd1a1c74..0d7f6977ffb 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -45,17 +45,29 @@ wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
+                                       void *present_info_ptr, uint64_t present_id);
+
+ struct wsi_metal_layer_blit_context;
++struct wsi_metal_blit_image;
++
++struct wsi_metal_blit_image *
++wsi_metal_create_blit_image(struct wsi_metal_layer_blit_context *context,
++                            void *mapping, size_t mapped_size, size_t data_size);
++
++VkResult
++wsi_metal_wait_blit_image(struct wsi_metal_blit_image *image, uint64_t timeout_ns);
++
++void
++wsi_metal_destroy_blit_image(struct wsi_metal_blit_image *image);
+
+ struct wsi_metal_layer_blit_context *
+-wsi_create_metal_layer_blit_context();
++wsi_create_metal_layer_blit_context(const CAMetalLayer *layer);
+
+ void
+ wsi_destroy_metal_layer_blit_context(struct wsi_metal_layer_blit_context *context);
+
+-void
++VkResult
+ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
+-   CAMetalDrawable **drawable_ptr, void *buffer,
+-   uint32_t width, uint32_t height, uint32_t row_pitch);
++   CAMetalDrawable **drawable_ptr, struct wsi_metal_blit_image *image,
++   uint32_t width, uint32_t height, uint32_t row_pitch,
++   void (*presented)(void *, uint64_t), void *present_info, uint64_t present_id);
+ void
+ wsi_metal_layer_present(CAMetalDrawable **drawable_ptr);
+
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 6308d70da11..124c7036a8c 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -10,6 +10,7 @@
+
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <Metal/Metal.h>
++#include <unistd.h>
+
+ void
+ wsi_metal_layer_size(const CAMetalLayer *metal_layer,
+@@ -300,16 +301,28 @@ struct wsi_metal_layer_blit_context {
+    id<MTLCommandQueue> commandQueue;
+ };
+
++struct wsi_metal_blit_image {
++   id<MTLBuffer> buffer;
++   dispatch_group_t readers;
++   VkResult last_result;
++   void *copy_source;
++   NSUInteger data_size;
++};
++
+ struct wsi_metal_layer_blit_context *
+-wsi_create_metal_layer_blit_context()
++wsi_create_metal_layer_blit_context(const CAMetalLayer *layer)
+ {
+    @autoreleasepool {
+-      struct wsi_metal_layer_blit_context *context = malloc(sizeof(struct wsi_metal_layer_blit_context));
+-      memset((void*)context, 0, sizeof(*context));
++      struct wsi_metal_layer_blit_context *context = calloc(1, sizeof(*context));
++      if (!context)
++         return NULL;
+
+-      context->device = MTLCreateSystemDefaultDevice();
++      context->device = [layer.device retain];
+       context->commandQueue = [context->device newCommandQueue];
+-
++      if (!context->commandQueue) {
++         wsi_destroy_metal_layer_blit_context(context);
++         return NULL;
++      }
+       return context;
+    }
+ }
+@@ -317,44 +330,116 @@ wsi_create_metal_layer_blit_context()
+ void
+ wsi_destroy_metal_layer_blit_context(struct wsi_metal_layer_blit_context *context)
+ {
+-   [context->commandQueue release];
+-   [context->device release];
+-   context->device = nil;
+-   context->commandQueue = nil;
+-   free(context);
++   if (context) {
++      [context->commandQueue release];
++      [context->device release];
++      free(context);
++   }
++}
++
++struct wsi_metal_blit_image *
++wsi_metal_create_blit_image(struct wsi_metal_layer_blit_context *context,
++                            void *mapping, size_t mapped_size, size_t data_size)
++{
++   if (!mapping || !data_size || data_size > mapped_size)
++      return NULL;
++   struct wsi_metal_blit_image *image = calloc(1, sizeof(*image));
++   if (!image)
++      return NULL;
++
++   // Metal requires an aligned pointer and a whole number of mapped pages.
++   // Only include trailing padding that belongs to this Vulkan allocation.
++   const size_t page_size = getpagesize();
++   const size_t import_size = (data_size + page_size - 1) & ~(page_size - 1);
++   if ((uintptr_t)mapping % page_size == 0 && import_size >= data_size &&
++       import_size <= mapped_size) {
++      image->buffer = [context->device newBufferWithBytesNoCopy:mapping
++         length:import_size options:MTLResourceStorageModeShared deallocator:nil];
++   }
++   if (!image->buffer) {
++      image->buffer = [context->device newBufferWithLength:data_size
++         options:MTLResourceStorageModeShared];
++      if (!image->buffer.contents) {
++         [image->buffer release];
++         free(image);
++         return NULL;
++      }
++      image->copy_source = mapping;
++   }
++   image->readers = dispatch_group_create();
++   if (!image->readers) {
++      [image->buffer release];
++      free(image);
++      return NULL;
++   }
++   image->last_result = VK_SUCCESS;
++   image->data_size = data_size;
++   return image;
++}
++
++VkResult
++wsi_metal_wait_blit_image(struct wsi_metal_blit_image *image, uint64_t timeout_ns)
++{
++   if (!image)
++      return VK_SUCCESS;
++   dispatch_time_t deadline = DISPATCH_TIME_FOREVER;
++   if (timeout_ns < INT64_MAX)
++      deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ns);
++   if (dispatch_group_wait(image->readers, deadline))
++      return VK_TIMEOUT;
++   return image->last_result;
+ }
+
+ void
++wsi_metal_destroy_blit_image(struct wsi_metal_blit_image *image)
++{
++   if (image) {
++      wsi_metal_wait_blit_image(image, UINT64_MAX);
++      dispatch_release(image->readers);
++      [image->buffer release];
++      free(image);
++   }
++}
++
++VkResult
+ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
+-   CAMetalDrawable **drawable_ptr, void *buffer,
+-   uint32_t width, uint32_t height, uint32_t row_pitch)
++   CAMetalDrawable **drawable_ptr, struct wsi_metal_blit_image *image,
++   uint32_t width, uint32_t height, uint32_t row_pitch,
++   void (*presented)(void *, uint64_t), void *present_info, uint64_t present_id)
+ {
+    @autoreleasepool {
+-      id<CAMetalDrawable> drawable = [(id<CAMetalDrawable>)*drawable_ptr autorelease];
+-
++      id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)*drawable_ptr;
+       id<MTLCommandBuffer> commandBuffer = [context->commandQueue commandBuffer];
+       id<MTLBlitCommandEncoder> commandEncoder = [commandBuffer blitCommandEncoder];
++      if (!commandEncoder)
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+-      NSUInteger image_size = height * row_pitch;
+-      id<MTLBuffer> image_buffer = [[context->device newBufferWithBytesNoCopy:buffer
+-         length:image_size
+-         options:MTLResourceStorageModeShared
+-         deallocator:nil] autorelease];
+-
+-      [commandEncoder copyFromBuffer:image_buffer
++      if (image->copy_source)
++         memcpy(image->buffer.contents, image->copy_source, image->data_size);
++      [commandEncoder copyFromBuffer:image->buffer
+          sourceOffset:0
+          sourceBytesPerRow:row_pitch
+-         sourceBytesPerImage:image_size
++         sourceBytesPerImage:image->data_size
+          sourceSize:MTLSizeMake(width, height, 1)
+          toTexture:drawable.texture
+          destinationSlice:0
+          destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+       [commandEncoder endEncoding];
++      if (present_id)
++         wsi_metal_layer_add_presented_handler(*drawable_ptr, presented, present_info, present_id);
+       [commandBuffer presentDrawable:drawable];
++      dispatch_group_enter(image->readers);
++      [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
++         image->last_result = done.status == MTLCommandBufferStatusCompleted
++                              ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
++         dispatch_group_leave(image->readers);
++      }];
+       [commandBuffer commit];
+
+-      *drawable_ptr = nil;
++      [drawable release];
++      *drawable_ptr = NULL;
++      return VK_SUCCESS;
+    }
+ }
+
+--
