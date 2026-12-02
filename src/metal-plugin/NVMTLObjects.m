@@ -830,7 +830,7 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
     if (!b || !d || !d.width || nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8) || a8 || !bpp) {
         nvlog("texture buffer: format %lu width %lu is not carried -> nil", (unsigned long)d.pixelFormat, (unsigned long)d.width); return nil; }
     const size_t range = (size_t)d.width * bpp;
-    NVMTLTexture *t = [NVMTLTexture new]; int st = 0;
+    NVMTLTexture *t = [[NVMTLTexture alloc] initWithTextureDescriptor:d]; int st = 0;
     if (nvmtl_vk_texel_view_create(&b->_b, offset, range, vkf, (d.usage & MTLTextureUsageShaderWrite) != 0, &t->_tbAlias, &t->_tbView, &st)) {
         nvlog("texture buffer: %lu x fmt %lu at offset %lu of a %zu-byte buffer -> nil (reason above)", (unsigned long)d.width,
               (unsigned long)d.pixelFormat, (unsigned long)offset, b->_b.size); return nil; }
@@ -897,7 +897,7 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) {
         nvlog("buffer newTextureWithDescriptor: pixelFormat %lu has no VkFormat -> nil", (unsigned long)d.pixelFormat); return nil; }
-    NVMTLTexture *t = [NVMTLTexture new];
+    NVMTLTexture *t = [[NVMTLTexture alloc] initWithTextureDescriptor:d];
     static int noRecycle = -1; if (noRecycle < 0) { noRecycle = getenv("NVMTL_NO_BUFTEX_RECYCLE") != NULL;
         nvlog("buffer texture: dres R3 recycle %s", noRecycle ? "OFF (NVMTL_NO_BUFTEX_RECYCLE)" : "ON"); }
     const uint32_t bkey[12] = { 2, (uint32_t)w, (uint32_t)h, vkf, bpp, (uint32_t)a8, (d.usage & MTLTextureUsageShaderWrite) != 0,
@@ -1221,6 +1221,15 @@ unsigned long long nvmtl_tex_objs_live(void) {
 }
 unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
 @implementation NVMTLTexture
+- (instancetype)initWithTextureDescriptor:(MTLTextureDescriptor *)descriptor {
+    self = [super init];
+    if (self) {
+        SEL selector = sel_registerName("isDrawable");
+        _drawable = [descriptor respondsToSelector:selector] && ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, selector);
+    }
+    return self;
+}
+- (BOOL)isDrawable { return _drawable; }
 + (instancetype)alloc { nvmtl_tex_objs_made++; return [super alloc]; }
 // SPI: the CPU rewrote the memory behind this texture. A linear view over a buffer reads that memory (resync the buffer's
 // GPU copy, if it keeps one); a copied stand-in (newTiledTextureWithDescriptor's fallback) is copied again.
@@ -1689,12 +1698,15 @@ static NVMTLTexture *nvmtl_texbuf_view(NVMTLTexture *t, MTLPixelFormat f) {
         nvlog("newTextureView: texture-buffer view as format %lu is not carried -> nil", (unsigned long)f); return nil; }
     MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:f width:t->_backBPR / bpp
                                                                             resourceOptions:[t->_backBuf resourceOptions] usage:t->_usage];
-    return nvmtl_texbuf_make(t->_backBuf, d, t->_backOff);
+    NVMTLTexture *view = nvmtl_texbuf_make(t->_backBuf, d, t->_backOff);
+    if (view) view->_drawable = t->_drawable;
+    return view;
 }
 - (id<MTLTexture>)nvmtlViewWithFormat:(MTLPixelFormat)f levels:(NSRange)levels {
     if (!levels.length || levels.location >= self.mipmapLevelCount || levels.length > self.mipmapLevelCount - levels.location) return nil;
     if ([self nvi]->mtl_type == 9) return nvmtl_texbuf_view(self, f);
     NVMTLTexture *v = [NVMTLTexture new];
+    v->_drawable = _drawable;
     { NVMTLTexture *vp_ = _parent ? _parent : self; __atomic_fetch_add(&vp_->_nviews, 1, __ATOMIC_ACQ_REL); }  v->_parent = _parent ? _parent : self; v->_usage = [self usage];
     v->_q = _q; v->_fmt = f; v->_surf = _surf; v->_plane = _plane;
     v->_mips = (uint32_t)levels.length;
@@ -1744,6 +1756,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
     if (tt == MTLTextureType3D && [self nvi]->mtl_type == 7 && !slices.location) slices = NSMakeRange(0, 1);
     if (((tt == MTLTextureType1D || tt == MTLTextureType1DArray) && [self nvi]->mtl_type != (uint32_t)tt) || (tt == MTLTextureType2DMultisample && ([self nvi]->mtl_type != 4 && [self nvi]->mtl_type != 8)) || (tt == MTLTextureType2DMultisampleArray && [self nvi]->mtl_type != 8) || (([self nvi]->mtl_type == 4 || [self nvi]->mtl_type == 8) && tt != MTLTextureType2DMultisample && tt != MTLTextureType2DMultisampleArray) || (tt == MTLTextureType3D && [self nvi]->mtl_type != 7)) { nvlog("newTextureView: textureType %lu of a %u-typed texture — not carried", (unsigned long)tt, [self nvi]->mtl_type); return nil; }
     NVMTLTexture *v = [NVMTLTexture new];
+    v->_drawable = _drawable;
     { NVMTLTexture *vp_ = _parent ? _parent : self; __atomic_fetch_add(&vp_->_nviews, 1, __ATOMIC_ACQ_REL); }  v->_parent = _parent ? _parent : self; v->_usage = [self usage];  v->_q = _q; v->_fmt = f; v->_surf = _surf; v->_plane = _plane; v->_mips = (uint32_t)levels.length;
     v->_viewParent = self; v->_relativeLevel = (uint32_t)levels.location; v->_relativeSlice = (uint32_t)slices.location;
     v->_viewType = (uint32_t)tt; v->_viewSlices = (uint32_t)slices.length;
@@ -4146,7 +4159,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     extern nvk_queue *nvmtl_device_queue(void);
     if (_type != MTLHeapTypePlacement) { nvlog("heap newTextureWithDescriptor:offset: on a non-placement heap"); return nil; }
     if (!d) return nil;
-    NVMTLTexture *t = [NVMTLTexture new];
+    NVMTLTexture *t = [[NVMTLTexture alloc] initWithTextureDescriptor:d];
     t->_fmt = d.pixelFormat; t->_mips = (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1);
     t->_usage = d.usage;
     uint32_t dvk = 0, dasp = 0;
@@ -4246,7 +4259,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     const uint32_t type = (uint32_t)d.textureType, layers = nvmtl_vk_layers_for_desc(type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
     const int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
     const uint32_t key[12] = { 1, w, hh, vkf, bpp, (uint32_t)a8, mips, (uint32_t)wantStex, type, layers, 0, 0 };
-    NVMTLTexture *t = [NVMTLTexture new];
+    NVMTLTexture *t = [[NVMTLTexture alloc] initWithTextureDescriptor:d];
     NSUInteger off = 0, len = charge; BOOL rec = NO;
     if (!noRecycle && _npk && nvmtl_heap_unpark(self, key, &t->_i, &off, &len) == 0) {
         rec = YES; t->_i.layout = 0;

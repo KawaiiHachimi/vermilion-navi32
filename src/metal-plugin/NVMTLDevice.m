@@ -887,7 +887,7 @@ static BOOL nvmtl_desc_fbo(MTLTextureDescriptor *d) {
         return b ? [b newTextureWithDescriptor:d offset:0 bytesPerRow:(NSUInteger)d.width * bpp] : nil;
     }
     if (nvmtl_alloc_blocked()) return nil;
-    NVMTLTexture *t = [NVMTLTexture new];
+    NVMTLTexture *t = [[NVMTLTexture alloc] initWithTextureDescriptor:d];
     t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift)
              | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
     t->_fbo = nvmtl_desc_fbo(d);
@@ -1243,7 +1243,7 @@ static void nvmtl_surface_keep(id dev, NSData *key, NVMTLTexture *t) {
     size_t w = d.width, h = d.height;
     if (!w || !h || w > UINT32_MAX || h > UINT32_MAX) return nil;
     if (surf && plane >= MAX((size_t)1, IOSurfaceGetPlaneCount(surf))) return nil;
-    NVMTLTexture *t = [NVMTLTexture new];
+    NVMTLTexture *t = [[NVMTLTexture alloc] initWithTextureDescriptor:d];
     t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift)
              | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
     t->_fbo = nvmtl_desc_fbo(d);
@@ -1264,6 +1264,8 @@ static void nvmtl_surface_keep(id dev, NSData *key, NVMTLTexture *t) {
         NVMTLTexture *alias = (NVMTLTexture *)[backing newTextureViewWithPixelFormat:d.pixelFormat];
         if (alias) {
             alias->_viewParent = nil; alias->_ropt = t->_ropt; alias->_fbo = t->_fbo;
+            // The IOSurface backing is shared, but this wrapper has its own drawable flag.
+            alias->_drawable = t->_drawable;
             alias->_usage = nvmtl_surface_report_usage(d.usage, alias->_stex, ([alias nvi]->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0);
             if (!d.usage) nvmtl_surface_unknown_note(surf, w, h, d.pixelFormat, 1, alias->_stex, alias->_usage);
             nvmtl_texture_desc_swizzle(alias, d);

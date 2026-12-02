@@ -59,6 +59,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   // a copied stand-in for a linear view over a buffer: where its level 0 came from, re-copied on -didModifyData
   NVMTLBuffer *_cpSrc; NSUInteger _cpOff, _cpBPR;
 }
+- (instancetype)initWithTextureDescriptor:(MTLTextureDescriptor *)descriptor;
 - (nvk_image *)nvi;
 - (void *)nvview;
 - (void *)nvsampleview;
@@ -250,7 +251,7 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
   uint64_t _useEp;
   BOOL _texSeen;
 } @end
-@interface NVMTLTexture () { @public NSString *_label; MTLResourceOptions _ropt; BOOL _shareable; BOOL _fbo;
+@interface NVMTLTexture () { @public NSString *_label; MTLResourceOptions _ropt; BOOL _shareable; BOOL _fbo; BOOL _drawable;
   MTLTextureSwizzleChannels _swz; BOOL _hasSwz; void *_swzView;
   void *_tbView, *_tbAlias; BOOL _tbStorage;
   int _resRefs;
