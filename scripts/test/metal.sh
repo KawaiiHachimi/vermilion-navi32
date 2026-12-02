@@ -14,11 +14,24 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 src=$root/tests/plugin
 include=$root/src/metal-plugin
+gpu_check="$work/check"
+if [ "${METAL_TEST_QUALIFIED:-0}" = 1 ]; then
+    gpu_check="$work/metaltest"
+    case ",$(sysctl -n debug.phxbo_vram_proc)," in
+        *,metaltest,*) ;;
+        *) echo "metaltest is outside the active VRAM placement list" >&2; exit 1 ;;
+    esac
+    sysctl -n debug.phxbo_vram_stat | grep -Eq '^mode=1 .*selftest=1 broken=0$' || {
+        echo "VRAM placement is not qualified on this boot" >&2; exit 1;
+    }
+fi
 
-xcrun clang -O2 -I "$include" "$src/test_copy_compat.c" -o "$work/check"
-"$work/check"
-xcrun clang -arch x86_64 -O2 -I "$include" "$src/test_msaa_transfers.c" -o "$work/check"
-"$work/check" "$plugin"
+for source in "$src/test_copy_compat.c" "$src/test_pool_range.c"; do
+    xcrun clang -O2 -I "$include" "$source" -o "$work/check"
+    "$work/check"
+done
+xcrun clang -arch x86_64 -O2 -I "$include" "$src/test_msaa_transfers.c" -o "$gpu_check"
+"$gpu_check" "$plugin"
 
 for source in "$src"/*.m; do
     set -- -framework Foundation -framework Metal -framework IOKit
@@ -26,7 +39,7 @@ for source in "$src"/*.m; do
         test_drawable_metadata.m) set -- "$@" -framework IOSurface -framework CoreImage -framework QuartzCore -framework CoreGraphics ;;
     esac
     echo "== ${source##*/}"
-    xcrun clang -arch x86_64 -mmacosx-version-min=26.0 -O2 -fobjc-arc "$source" "$@" -o "$work/check"
-    "$work/check" "$plugin"
+    xcrun clang -arch x86_64 -mmacosx-version-min=26.0 -O2 -fobjc-arc "$source" "$@" -o "$gpu_check"
+    "$gpu_check" "$plugin"
 done
 echo "Metal regression tests passed"

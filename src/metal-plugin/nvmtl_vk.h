@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
-typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem; int htype; /* its memory type + 1 when known (0 = unknown) */ } nvk_buffer;
+typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem; int dedicated; int htype; /* its memory type + 1 when known (0 = unknown) */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
 #define NVMTL_VFL_MAX 16
 typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vpair; uint32_t vfl_n; uint32_t vfl[NVMTL_VFL_MAX];  uint64_t up_token; } nvk_image;
@@ -102,6 +102,15 @@ void nvmtl_vk_limits(uint32_t *layers, uint32_t *shared_bytes, uint32_t wg[3], u
 int nvmtl_vk_tg_reject(const uint32_t l[3], const uint32_t *t, const char *kernel, uint32_t lin);
 void nvmtl_vk_pubcaps(uint32_t *color_samples, uint32_t *depth_samples, uint64_t *max_storage_range, uint64_t *linear_align);
 int  nvmtl_vk_buffer_create(size_t size, int host_visible, nvk_buffer *out);
+int  nvmtl_vk_metal_buffer_create(size_t size, int host_visible, nvk_buffer *out);
+// Per-process counts for the client Private/Managed GPU backing suballocator.
+typedef struct {
+    uint64_t vendor, device, enabled, eligible, fallback;
+    uint64_t blocks, leases, pending, reserved_bytes, used_bytes;
+    uint64_t requested, placement_refusals, trimmed_bytes;
+} nvk_private_pool_stats;
+int nvmtl_vk_private_pool_report(nvk_private_pool_stats *stats, size_t length);
+uint64_t nvmtl_vk_trim_private_pool(void);
 enum { NVP_BEGIN, NVP_BUFNEW, NVP_BUFPOOL, NVP_BUFDEL, NVP_HEAP, NVP_SYNCIN, NVP_SYNCOUT, NVP_COPY, NVP_N };
 uint64_t nvmtl_perf_now(void);
 void nvmtl_perf_note(int what, uint64_t t0, uint64_t bytes);
