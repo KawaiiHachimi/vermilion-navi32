@@ -56,6 +56,7 @@ public:
     IOReturn vramClear(uint64_t off, uint64_t bytes);           // zeros, counted in debug.phxbo_vram_stat
     int vramSelftest();
     int vramStat(char *b, size_t cap);
+    void readMemoryPools(phxn_memory_report &report);
     // b159: CPU-visible VRAM BOs inside the BAR0 window (phx_vram.cpp): [kVisPoolBase, BAR0 end) when BAR0 is bigger
     // than the fixed layout (EFI stage vermilion-trust-bar1g: 1 GiB)
     uint64_t vramVisAlloc(uint64_t bytes);                      // a VRAM offset inside BAR0, 0 = none
@@ -428,7 +429,9 @@ public:
             o += snprintf(b + o, n - o, "contexts busy %u, tables in use %u\nlast map failure: %s\n", busy, tables, gVmLastFail[0] ? gVmLastFail : "none");
         if (o > 0 && static_cast<size_t>(o) < n)
             o += snprintf(b + o, n - o, "BO MB: vis %lld hi %lld gtt %lld host %lld; TLB invalidation timeouts %d, longest wait %u us\n",
-                          gBoBytes[0] >> 20, gBoBytes[1] >> 20, gBoBytes[2] >> 20, gBoBytes[3] >> 20, gVmInvTimeouts, gVmInvMaxUs);
+                          (gBoBytes[PHXN_LOCAL_VISIBLE] + gBoBytes[PHXN_SYSTEM_VISIBLE]) >> 20,
+                          (gBoBytes[PHXN_LOCAL_HIGH] + gBoBytes[PHXN_SYSTEM_HIGH]) >> 20,
+                          gBoBytes[PHXN_SYSTEM_GTT] >> 20, gBoBytes[PHXN_HOST_IMPORT] >> 20, gVmInvTimeouts, gVmInvMaxUs);
         if (o > 0 && static_cast<size_t>(o) < n)
             o += snprintf(b + o, n - o, "BO create refused: vis %d hi %d gtt %d handles %d pages %d; VRAM placed as GTT (vis full) %d; last: %s\n",
                           gBoFails[0], gBoFails[1], gBoFails[2], gBoFails[3], gBoFails[4], gBoVisToGtt, gBoLastFail[0] ? gBoLastFail : "none");
@@ -543,6 +546,10 @@ private:
         uint64_t vram{0};         // b156: a VRAM-backed BO's pool offset (md is a 4 KiB anchor, kva NULL); 0 = system pages
         bool visVram{false};      // b159: vram is inside BAR0: md covers its BAR pages (CPU maps), kva the kernel's BAR view
     };
+    static phxn_bo_backing backingOf(const Bo &b) {
+        return phxmem::backing(b.host, b.vram != 0, b.visVram, b.domain == PHX_AMDGPU_GEM_DOMAIN_GTT,
+                               (b.bits & PHXN_PLACED_HI_POOL) != 0);
+    }
     struct Map {
         bool used;
         uint32_t handle;

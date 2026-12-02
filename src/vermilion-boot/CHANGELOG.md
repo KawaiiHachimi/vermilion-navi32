@@ -5,6 +5,8 @@ For every new kext build: bump `PHX_KEXT_BUILD` and add its line at the top of t
 refuses an unbumped build). The host test suites named below (pipe2_test, pipe0_test, ...) belong to the development
 tree and are not included here.
 
+- 170 (Navi 32 branch): additive read-only QueryInfo for actual BO backing, physical pool headroom and mapped BAR size. Legacy BO domains, admission limits and QueryInfo are preserved.
+
 - 169 (Navi 32 branch, host-tested): split large VRAM clears at the encoded capacity of a rotating IB slot. A submitted clear that times out keeps its range quarantined and blocks later IB reuse for this boot. Queue adoption waits for any active clear and refuses a queue with outstanding work. Hardware boot pending.
 
 - 168 (Navi 32 branch, host build): relocate the 48 captured display plan tables to `plans/`. Before updating the build identifier the reorganized RX 7800 XT executable matched b167 byte for byte.

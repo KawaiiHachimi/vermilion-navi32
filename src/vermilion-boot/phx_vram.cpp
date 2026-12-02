@@ -112,6 +112,23 @@ void PhxBringup::vramVisRelease(IOMemoryDescriptor *md, uint64_t off, uint64_t b
     IOLockUnlock(vramLock);
 }
 
+// This query does not initialize a pool or reap parked BAR mappings. Bytes
+// reserved by an in-flight clear, quarantine or CPU map remain unavailable.
+void PhxBringup::readMemoryPools(phxn_memory_report &r) {
+    r.device_vram = fbSize;
+    r.bar0_assigned = fbBarLen;
+    r.bar0_mapped = fbAperLen;
+    if (!vramLock) return;
+    IOLockLock(vramLock);
+    auto snapshot = [](const phxvram::Pool *p) -> phxn_memory_pool {
+        if (!p || !p->end) return {};
+        return {p->end - p->base, phxvram::freeBytes(*p), phxvram::largest(*p)};
+    };
+    r.visible = snapshot(vispool);
+    r.high = snapshot(vpool);
+    IOLockUnlock(vramLock);
+}
+
 uint64_t PhxBringup::vramVisTotal() {
     if (!vramLock)
         return 0;

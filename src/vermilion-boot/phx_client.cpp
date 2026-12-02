@@ -265,7 +265,7 @@ void IOAccelPhxNativeClient::freeAll() {
     for (uint32_t h = 1; h < PHXN_MAX_BOS; h++)
         if (bos[h].md) {
             const Bo &b = bos[h];
-            OSAddAtomic64(-static_cast<SInt64>(b.size), &gBoBytes[b.host ? 3 : b.domain == 2 ? 2 : (b.bits & PHXN_PLACED_HI_POOL) ? 1 : 0]);
+            OSAddAtomic64(-static_cast<SInt64>(b.size), &gBoBytes[backingOf(b)]);
             boRelease(bos[h]);
         }
 }
@@ -447,6 +447,27 @@ IOReturn IOAccelPhxNativeClient::doHello(IOExternalMethodArguments *a) {
 }
 
 IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
+    if (shape(a, 1, 0, 0, sizeof(phxn_memory_report)) && a->scalarInput[0] == PHXN_QUERY_MEMORY_V1) {
+        phxn_memory_report r{};
+        r.version = 1;
+        r.local_eligible = phxBoVramProcOn();
+        owner->readMemoryPools(r);
+        // externalMethod holds this user client's lock. Only the separately
+        // sampled global totals can advance during a concurrent allocation.
+        for (unsigned i = 0; i < PHXN_BACKING_COUNT; ++i)
+            r.global[i] = static_cast<uint64_t>(__atomic_load_n(&gBoBytes[i], __ATOMIC_RELAXED));
+        for (unsigned i = 1; i < PHXN_MAX_BOS; ++i) {
+            const Bo &b = bos[i];
+            if (!b.md) continue;
+            r.session[backingOf(b)] += b.size;
+            if (b.freeSeq) r.deferred += b.size;
+            if (b.scanSlot) r.scanout_alias += b.size;
+        }
+        r.visible_headroom = phxmem::headroom(r.local_eligible, r.visible.capacity, visUsed, r.visible.free_bytes);
+        r.high_headroom = phxmem::headroom(r.local_eligible, kHiTotal, hiUsed, r.high.free_bytes);
+        bcopy(&r, a->structureOutput, sizeof(r));
+        return kIOReturnSuccess;
+    }
     if (!shape(a, 0, 0, 0, sizeof(phxn_info)))
         return kIOReturnBadArgument;
     phxn_info inf;
@@ -545,9 +566,9 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
                 OSIncrementAtomic64(&gVramLeaked);   // the GPU may not have finished with the range: never handed out again
             } else if ((anchor = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, 4096, PAGE_SIZE))) {
                 hiUsed += size;
-                OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[1]);
                 bos[hv] = Bo{anchor, size, 4, PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED, nullptr, false};
                 bos[hv].vram = off;
+                OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[backingOf(bos[hv])]);
                 a->scalarOutput[0] = hv;
                 a->scalarOutput[1] = size;
                 a->scalarOutput[2] = 4;
@@ -574,10 +595,10 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
                 OSIncrementAtomic64(&gVramLeaked);   // a failed clear may still be running: never handed out again
             } else if ((bar = IOMemoryDescriptor::withPhysicalAddress(owner->barPhys() + off, size, kIODirectionInOut))) {
                 visUsed += size;
-                OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[0]);
                 bos[hv] = Bo{bar, size, 4, PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED, kv, false};
                 bos[hv].vram = off;
                 bos[hv].visVram = true;
+                OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[backingOf(bos[hv])]);
                 OSIncrementAtomic64(&gVramVisBos);
                 a->scalarOutput[0] = hv;
                 a->scalarOutput[1] = size;
@@ -661,8 +682,8 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
     OSAddAtomic64(static_cast<SInt64>(t1 - t0), &gBoAllocNs);
     OSAddAtomic64(static_cast<SInt64>(phxNowNs() - t1), &gBoZeroNs);
     *pool += size;
-    OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[pool == &visUsed ? 0 : pool == &hiUsed ? 1 : 2]);
     bos[h] = Bo{md, size, domain, bits, static_cast<uint8_t *>(md->getBytesNoCopy()), false};
+    OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[backingOf(bos[h])]);
     a->scalarOutput[0] = h;
     a->scalarOutput[1] = size;
     a->scalarOutput[2] = domain;
@@ -706,8 +727,7 @@ void IOAccelPhxNativeClient::finishFree(uint32_t h) {
             if (vmid)
                 owner->vmUnmap(vmid, maps[i].va, maps[i].size);
         }
-    const int pi = b->host ? 3 : b->domain == 2 ? 2 : (b->bits & PHXN_PLACED_HI_POOL) ? 1 : 0;
-    OSAddAtomic64(-static_cast<SInt64>(b->size), &gBoBytes[pi]);
+    OSAddAtomic64(-static_cast<SInt64>(b->size), &gBoBytes[backingOf(*b)]);
     if (b->host)
         hostUsed -= b->size;
     else if (b->domain == 2)
@@ -826,8 +846,8 @@ IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
         return r;
     }
     hostUsed += size;
-    OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[3]);
     bos[h] = Bo{md, size, 2, 0, nullptr, true};
+    OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[backingOf(bos[h])]);
     a->scalarOutput[0] = h;
     a->scalarOutput[1] = size;
     a->scalarOutput[2] = 0;

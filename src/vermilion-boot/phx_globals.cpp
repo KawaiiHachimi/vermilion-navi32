@@ -35,8 +35,8 @@ static inline bool phxMmIdxDword(uint64_t first, uint64_t count) { return first 
 // GPU VM telemetry, read with `sysctl debug.phxvm` (this kext's IOLog output never shows in the unified log)
 static volatile SInt32 gVmMapFails, gVmUnmapTimeouts, gVmCtxCloses, gVmCtxRetired, gVmPoolFull, gVmCtxCap, gVmInvTimeouts;
 static volatile UInt32 gVmInvMaxUs;
-// bytes of BOs alive in each pool, all clients: 0 visible VRAM, 1 hi VRAM, 2 GTT, 3 host imports (debug.phxvm)
-static volatile SInt64 gBoBytes[4];
+// Live BO bytes, all clients, split by backing and legacy domain. A timed-out client retains its charges.
+static volatile SInt64 gBoBytes[PHXN_BACKING_COUNT];
 static char gVmLastFail[192];
 // BO creations refused, by cause: 0 visible VRAM budget, 1 hi VRAM budget, 2 GTT, 3 handle table, 4 page allocation
 // (debug.phxvm), and the last refusal with that client's pools as they were
@@ -98,8 +98,8 @@ static void phxSelectAsic(uint32_t deviceId) {
     gGcL2Shift = a.gcL2Shift;
 }
 
-// Pools reported to RADV. E1 backs every BO with system memory, so these are budgets, not hardware:
-// BAR0 is 256 MiB on this machine, the UMA carve-out 6 GiB.
+// Legacy per-client logical limits. Qualified allocations can use physical high/visible pools;
+// compatible VRAM domains may also be backed by system pages. The physical pool sizes are board-specific.
 static constexpr uint64_t kVisTotal = 256ull << 20;
 // b47: 6 GiB / 2 GiB (were 1536 / 512 MiB): WindowServer's images reached 1690 MB after ~50 min and every later colour
 // image failed (cursor trails on an empty desktop, 2026-10-25 22:47); the machine has 32 GB
