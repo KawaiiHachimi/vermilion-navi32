@@ -1,0 +1,701 @@
+From 99e7c9c3cd088e0a1573a6dc3c76ffa6e4d75971 Mon Sep 17 00:00:00 2001
+From: Vermilion contributors <vermilion@example.invalid>
+Date: Thu, 3 Dec 2026 04:00:23 +0800
+Subject: [PATCH] radv/darwin: reuse returning Navi32 drawable pages for
+ presentation
+
+On opt-in BGRA8 swapchains, copy the application image directly into the
+linear pages of the acquired Metal drawable. Confirm both device registry
+IDs resolve to the same PCI GPU, validate the surface plane layout and
+wait for the Vulkan copy before publishing it. Cache the import alongside
+the slot and prefer a ready slot with the same retained surface on reuse.
+Keep the Metal staging path for other formats, devices and layouts.
+---
+ src/amd/common/darwin/ac_darwin_iokit.c       |   8 +-
+ src/amd/common/darwin/ac_darwin_kext.c        |   6 +
+ src/amd/common/darwin/ac_darwin_kext.h        |   2 +
+ src/amd/vulkan/radv_wsi.c                     |   4 +
+ .../winsys/amdgpu/radv_darwin_scanout.c       |   6 +
+ .../winsys/amdgpu/radv_darwin_scanout.h       |   2 +
+ src/vulkan/meson.build                        |   2 +-
+ src/vulkan/wsi/wsi_common.h                   |   1 +
+ src/vulkan/wsi/wsi_common_metal.c             | 245 +++++++++++++++++-
+ src/vulkan/wsi/wsi_common_metal_layer.h       |  21 ++
+ src/vulkan/wsi/wsi_common_metal_layer.m       | 107 ++++++++
+ 11 files changed, 390 insertions(+), 14 deletions(-)
+
+diff --git a/src/amd/common/darwin/ac_darwin_iokit.c b/src/amd/common/darwin/ac_darwin_iokit.c
+index 1b04b990fe3..2a2b3106054 100644
+--- a/src/amd/common/darwin/ac_darwin_iokit.c
++++ b/src/amd/common/darwin/ac_darwin_iokit.c
+@@ -99,8 +99,12 @@ acd_kext_open_iokit(struct acd_kext **out)
+          break;
+       usleep(10000);
+    }
+-   if (svc)
++   uint64_t registry_id = 0;
++   if (svc) {
++      if (kr == KERN_SUCCESS)
++         IORegistryEntryGetRegistryEntryID(svc, &registry_id);
+       IOObjectRelease(svc);
++   }
+    bool proxy = false;
+    if (kr != KERN_SUCCESS && !strcmp(svc_class, ACD_SERVICE_PHOENIX)) {
+       io_service_t acc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(ACD_PROXY_SERVICE));
+@@ -110,6 +114,7 @@ acd_kext_open_iokit(struct acd_kext **out)
+             conn = pc;
+             kr = KERN_SUCCESS;
+             proxy = true;
++            IORegistryEntryGetRegistryEntryID(acc, &registry_id);
+          }
+          IOObjectRelease(acc);
+       }
+@@ -136,6 +141,7 @@ acd_kext_open_iokit(struct acd_kext **out)
+       .map = iokit_map,
+       .unmap = iokit_unmap,
+       .close = iokit_close,
++      .service_registry_id = registry_id,
+    };
+    *out = acd_kext_create(&ops, c);
+    return *out ? 0 : -ENOMEM;
+diff --git a/src/amd/common/darwin/ac_darwin_kext.c b/src/amd/common/darwin/ac_darwin_kext.c
+index 88b75004a23..dcde2c5b3c1 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.c
++++ b/src/amd/common/darwin/ac_darwin_kext.c
+@@ -113,6 +113,12 @@ acd_kext_create(const struct acd_kext_ops *ops, void *ctx)
+    return k;
+ }
+
++uint64_t
++acd_kext_service_registry_id(const struct acd_kext *k)
++{
++   return k ? k->ops.service_registry_id : 0;
++}
++
+ void
+ acd_kext_destroy(struct acd_kext *k)
+ {
+diff --git a/src/amd/common/darwin/ac_darwin_kext.h b/src/amd/common/darwin/ac_darwin_kext.h
+index b5c6832616e..aa94f5f047d 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.h
++++ b/src/amd/common/darwin/ac_darwin_kext.h
+@@ -91,6 +91,7 @@ struct acd_kext_ops {
+    void (*close)(void *ctx);
+    /* CLOCK_MONOTONIC in ns; NULL = clock_gettime. */
+    uint64_t (*now_ns)(void *ctx);
++   uint64_t service_registry_id; /* IOKit provider of this connection; zero on mocks */
+ };
+
+ struct acd_kext;
+@@ -98,6 +99,7 @@ struct acd_kext;
+ /* Takes ownership of ctx (ops->close is called at destroy). */
+ struct acd_kext *acd_kext_create(const struct acd_kext_ops *ops, void *ctx);
+ void acd_kext_destroy(struct acd_kext *k);
++uint64_t acd_kext_service_registry_id(const struct acd_kext *k);
+
+ /* Backend selection: RADV_DARWIN_MOCK=1 gives the in-process mock, otherwise the
+  * IOKit transport (IOServiceOpen of Navi48Bringup, type 'N48N'). Logs one clear
+diff --git a/src/amd/vulkan/radv_wsi.c b/src/amd/vulkan/radv_wsi.c
+index e9ed83c2978..0e5c62513fc 100644
+--- a/src/amd/vulkan/radv_wsi.c
++++ b/src/amd/vulkan/radv_wsi.c
+@@ -20,6 +20,9 @@
+
+ #include "tools/radv_debug.h"
+ #include "wsi_common.h"
++#if defined(HAVE_AMDGPU_DARWIN) && defined(VK_USE_PLATFORM_METAL_EXT)
++#include "winsys/amdgpu/radv_darwin_scanout.h"
++#endif
+
+ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+ radv_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+@@ -115,6 +118,7 @@ radv_init_wsi(struct radv_physical_device *pdev)
+ #if !(defined(HAVE_AMDGPU_DARWIN) && defined(VK_USE_PLATFORM_METAL_EXT))
+    pdev->wsi_device.get_blit_queue = radv_wsi_get_prime_blit_queue;
+ #else
++   pdev->wsi_device.metal.get_service_registry_id = radv_darwin_wsi_service_id;
+    /* macOS with the Metal WSI: the kext runs GFX and compute IBs only. A copy on the private SDMA queue reached it
+     * as a CS without any IB, which the Darwin layer refuses (-EINVAL), and the present failed: the copy stays on
+     * the presenting queue. */
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
+index 09a2d3e6e32..9ca6f5b7493 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.c
+@@ -29,6 +29,12 @@ scan_kext(VkDevice _dev)
+    return (k && minor >= 1) ? k : NULL;
+ }
+
++uint64_t
++radv_darwin_wsi_service_id(VkDevice device)
++{
++   return acd_kext_service_registry_id(scan_kext(device));
++}
++
+ static struct acd_kext *
+ scanx_kext(VkDevice _dev)
+ {
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
+index aa2fbf47eb0..dd35ec9b65b 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
++++ b/src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h
+@@ -38,6 +38,8 @@ uint32_t nvmtl_nvk_surface_dirty(VkDevice dev, uint32_t surface_id, uint32_t pla
+  * the kernel BO handle of a VkDeviceMemory (for n48n_scan_reg). The six exports above are unchanged. */
+ int radv_darwin_n48n_call(VkDevice dev, uint32_t sel, const uint64_t *sin, uint32_t nsin, const void *stin, size_t stinsz,
+                           uint64_t *sout, uint32_t *nsout, void *stout, size_t *stoutsz);
++/* Internal WSI identity of the actual RADV IOKit connection. */
++uint64_t radv_darwin_wsi_service_id(VkDevice device);
+ int radv_darwin_n48n_bo_handle(VkDevice dev, VkDeviceMemory mem, uint32_t *handle);
+
+ /* G6 (sandboxed applications): choose the IOService the 'N48N' connection is opened on. cls is "Navi48Bringup" (the default: WindowServer, root tools,
+diff --git a/src/vulkan/meson.build b/src/vulkan/meson.build
+index 614a33a47c6..3b6050e226d 100644
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -73,7 +73,7 @@ if with_platform_macos
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_METAL_EXT'
+   vulkan_wsi_deps += dependency(
+     'appleframeworks',
+-    modules : ['QuartzCore', 'Metal']
++    modules : ['QuartzCore', 'Metal', 'IOSurface', 'IOKit']
+   )
+ endif
+
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index cfb921da3b1..918edeec5d8 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -152,6 +152,7 @@ struct wsi_device {
+        * queue that will render to it. We need a way to query the queue to
+        * make it possible. */
+       void *(*get_mtl4_command_queue)(VkDevice device);
++      uint64_t (*get_service_registry_id)(VkDevice device);
+       VkResult (*bind_drawable_to_vkimage)(VkImage image, void *drawable);
+       /* Does not transfer the ownership to the command buffer. The command
+        * buffer must retain the drawable to ensure lifespan. */
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index b526d7fd263..4fb5597969d 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -5,6 +5,8 @@
+  */
+
+ #include "vk_instance.h"
++#include "vk_device.h"
++#include "util/u_debug.h"
+ #include "vk_physical_device.h"
+ #include "vk_util.h"
+
+@@ -339,6 +341,10 @@ struct wsi_metal_image {
+    CAMetalDrawable *drawable;
+    struct wsi_metal_blit_image *blit_image;
+    uint32_t slot_in_use;
++   uint32_t cached_surface_id; /* atomic hint only; the acquired pages are still checked */
++   struct wsi_image pages_copy;
++   struct wsi_metal_surface_pages pages;
++   bool pages_locked;
+ };
+
+ struct wsi_metal_present_info {
+@@ -364,6 +370,9 @@ struct wsi_metal_swapchain {
+    struct wsi_metal_present_info *present_info;
+
+    uint32_t current_image_index;
++   uint64_t direct_device;
++   bool trace_pages;
++   uint64_t page_presents, fallback_presents, page_imports, page_hits;
+
+    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
+    bool opaque_composition;
+@@ -589,6 +598,144 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+    return result;
+ }
+
++/* Reuse Mesa's normal image-to-buffer transfer and its host-read barrier.
++ * Only the destination changes: the caller's acquired drawable owns these
++ * pages, and the compositor can read them after the WSI fence and unlock. */
++static VkResult
++wsi_metal_import_pages(struct wsi_metal_swapchain *chain,
++                       struct wsi_metal_image *image,
++                       const struct wsi_metal_surface_pages *pages)
++{
++   struct wsi_swapchain *base = &chain->base;
++   const struct wsi_device *wsi = base->wsi;
++   VK_FROM_HANDLE(vk_device, dev, base->device);
++   const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++   const VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++   struct wsi_image *copy = &image->pages_copy;
++   copy->dma_buf_fd = -1;
++   const VkDeviceSize alignment = dev->physical->properties.minImportedHostPointerAlignment;
++   if (!dev->dispatch_table.GetMemoryHostPointerPropertiesEXT ||
++       !alignment || !pages->base || (uintptr_t)pages->base % alignment)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   VkMemoryHostPointerPropertiesEXT props = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++   };
++   VkResult result = dev->dispatch_table.GetMemoryHostPointerPropertiesEXT(
++      base->device, type, pages->base, &props);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const VkExternalMemoryBufferCreateInfo external = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = type,
++   };
++   const VkBufferCreateInfo buffer = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &external,
++      .size = (uint64_t)pages->stride * chain->extent.height,
++      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++   };
++   result = wsi->CreateBuffer(base->device, &buffer, &base->alloc, &copy->blit.buffer);
++   if (result != VK_SUCCESS)
++      return result;
++   VkMemoryRequirements req;
++   wsi->GetBufferMemoryRequirements(base->device, copy->blit.buffer, &req);
++   if (req.size > UINT64_MAX - (alignment - 1))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   const VkDeviceSize import_size = align64(req.size, alignment);
++   if (import_size > pages->size)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   uint32_t i;
++   for (i = 0; i < wsi->memory_props.memoryTypeCount; i++) {
++      if ((props.memoryTypeBits & req.memoryTypeBits & (1u << i)) &&
++          (wsi->memory_props.memoryTypes[i].propertyFlags & required) == required)
++         break;
++   }
++   if (i == wsi->memory_props.memoryTypeCount)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   const VkImportMemoryHostPointerInfoEXT host = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++      .handleType = type, .pHostPointer = pages->base,
++   };
++   const VkMemoryAllocateInfo alloc = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &host,
++      .allocationSize = import_size, .memoryTypeIndex = i,
++   };
++   result = wsi->AllocateMemory(base->device, &alloc, &base->alloc, &copy->blit.memory);
++   if (result == VK_SUCCESS)
++      result = wsi->BindBufferMemory(base->device, copy->blit.buffer, copy->blit.memory, 0);
++   if (result != VK_SUCCESS)
++      return result;
++
++   struct wsi_image_info info = base->image_info;
++   info.linear_stride = pages->stride;
++   copy->image = image->base.image; /* borrowed for command recording */
++   result = wsi_finish_create_blit_context(base, &info, copy);
++   copy->image = VK_NULL_HANDLE;
++   return result;
++}
++
++static void
++wsi_metal_forget_pages(struct wsi_metal_swapchain *chain, struct wsi_metal_image *image)
++{
++   if (image->pages.surface) {
++      p_atomic_set(&image->cached_surface_id, 0u);
++      wsi_destroy_image(&chain->base, &image->pages_copy);
++      wsi_metal_release_surface_pages(image->pages.surface);
++      image->pages = (struct wsi_metal_surface_pages){0};
++      image->pages_copy = (struct wsi_image){0};
++   }
++}
++
++static void
++wsi_metal_swap_copy_commands(struct wsi_metal_image *image)
++{
++   VkCommandBuffer *tmp = image->base.blit.cmd_buffers;
++   image->base.blit.cmd_buffers = image->pages_copy.blit.cmd_buffers;
++   image->pages_copy.blit.cmd_buffers = tmp;
++}
++
++static void
++wsi_metal_prepare_pages(struct wsi_metal_swapchain *chain, struct wsi_metal_image *image, uint32_t surface_hint)
++{
++   struct wsi_metal_surface_pages pages;
++   if (!wsi_metal_lock_surface_pages(image->drawable, chain->direct_device, chain->vk_format, chain->extent, &pages))
++      return;
++
++   if (image->pages.surface != pages.surface || image->pages.base != pages.base ||
++       image->pages.stride != pages.stride || image->pages.size != pages.size) {
++      wsi_metal_forget_pages(chain, image);
++      image->pages = pages; /* transfer the reference before any allocation */
++      VkResult r = wsi_metal_import_pages(chain, image, &pages);
++      if (r != VK_SUCCESS) {
++         if (chain->trace_pages && !p_atomic_read(&chain->fallback_presents))
++            fprintf(stderr, "Navi32 WSI: IOSurface page import refused (%d)\n", r);
++         wsi_metal_unlock_surface_pages(pages.surface);
++         wsi_metal_forget_pages(chain, image);
++         return;
++      }
++      p_atomic_set(&image->cached_surface_id, surface_hint);
++      if (chain->trace_pages)
++         p_atomic_inc(&chain->page_imports);
++   } else {
++      if (chain->trace_pages)
++         p_atomic_inc(&chain->page_hits);
++      wsi_metal_release_surface_pages(pages.surface);
++   }
++   wsi_metal_swap_copy_commands(image);
++   image->pages_locked = true;
++}
++
++static bool
++wsi_metal_finish_pages(struct wsi_metal_image *image)
++{
++   if (!image->pages_locked)
++      return true;
++   wsi_metal_swap_copy_commands(image);
++   image->pages_locked = false;
++   return wsi_metal_unlock_surface_pages(image->pages.surface);
++}
++
+ static VkResult
+ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+                                        const VkAcquireNextImageInfoKHR *info,
+@@ -605,22 +752,57 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+    timespec_add(&end_time, &rel_timeout, &start_time);
+
+    while (1) {
++      if (!wsi_metal_layer_kept_device(chain->surface->pLayer, chain->blit_context))
++         return VK_ERROR_OUT_OF_DATE_KHR;
+       /* Try to acquire an drawable. Unfortunately we might block for up to 1 second. */
+       CAMetalDrawable *drawable = wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
+       if (drawable) {
++         uint32_t surface_hint = chain->direct_device
++            ? wsi_metal_drawable_surface_id(drawable, chain->direct_device) : 0;
+          uint32_t i = chain->current_image_index;
++         bool ready = false;
++         /* Reusing the slot already backed by this CA surface keeps its host
++          * import and recorded copy commands. VkAcquireNextImageKHR need not
++          * return Vulkan indices in round-robin order. A hint never grants
++          * ownership: reserve the slot and check its last Metal read first. */
++         for (unsigned pass = surface_hint ? 0 : 1; pass < 2 && !ready; pass++) {
++            for (uint32_t n = 0; n < chain->base.image_count; n++) {
++               uint32_t index = (chain->current_image_index + n) % chain->base.image_count;
++               struct wsi_metal_image *candidate = &chain->images[index];
++               if (pass == 0 && p_atomic_read(&candidate->cached_surface_id) != surface_hint)
++                  continue;
++               if (p_atomic_cmpxchg(&candidate->slot_in_use, 0u, 1u))
++                  continue;
++               VkResult status = wsi_metal_wait_blit_image(candidate->blit_image, 0);
++               if (status == VK_SUCCESS) {
++                  i = index;
++                  ready = true;
++                  break;
++               }
++               p_atomic_set(&candidate->slot_in_use, 0u);
++               if (status != VK_TIMEOUT) {
++                  wsi_metal_release_drawable(drawable);
++                  return status;
++               }
++            }
++         }
++
+          struct wsi_metal_image *image = &chain->images[i];
+-         /* A different presenting queue may still own the slot. CA drawables
+-          * and Vulkan image indices are not necessarily released in order. */
+-         uint32_t n = 0;
+-         while (p_atomic_cmpxchg(&image->slot_in_use, 0u, 1u) != 0u) {
+-            if (++n == chain->base.image_count) {
++         if (!ready) {
++            if (!info->timeout) {
+                wsi_metal_release_drawable(drawable);
+-               thrd_yield();
+-               goto check_timeout;
++               return VK_NOT_READY;
++            }
++            uint32_t n = 0;
++            while (p_atomic_cmpxchg(&image->slot_in_use, 0u, 1u) != 0u) {
++               if (++n == chain->base.image_count) {
++                  wsi_metal_release_drawable(drawable);
++                  thrd_yield();
++                  goto check_timeout;
++               }
++               i = (i + 1) % chain->base.image_count;
++               image = &chain->images[i];
+             }
+-            i = (i + 1) % chain->base.image_count;
+-            image = &chain->images[i];
+          }
+
+          // The Vulkan present fence covers the copy into staging. Metal's
+@@ -632,7 +814,7 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+             timespec_sub_saturate(&delta, &end_time, &now);
+             remaining = timespec_to_nsec(&delta);
+          }
+-         VkResult result = wsi_metal_wait_blit_image(image->blit_image, remaining);
++         VkResult result = ready ? VK_SUCCESS : wsi_metal_wait_blit_image(image->blit_image, remaining);
+          if (result != VK_SUCCESS) {
+             wsi_metal_release_drawable(drawable);
+             p_atomic_set(&image->slot_in_use, 0u);
+@@ -641,6 +823,8 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+          chain->current_image_index = (i + 1) % chain->base.image_count;
+          *image_index = i;
+          image->drawable = drawable;
++         if (chain->direct_device)
++            wsi_metal_prepare_pages(chain, image, surface_hint);
+          if (!wsi_chain->wsi->sw) {
+             chain->base.wsi->metal.bind_drawable_to_vkimage(image->base.blit.image,
+                                                             image->drawable);
+@@ -670,8 +854,11 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
+    const uint32_t queue_count = chain->base.blit.queue != NULL ? 1 :
+                                 wsi->queue_family_count;
+
++   VkResult result = VK_SUCCESS;
+    for (uint32_t idx = 0; idx < count; idx++) {
+       struct wsi_metal_image *image = &chain->images[indices[idx]];
++      if (!wsi_metal_finish_pages(image))
++         result = VK_ERROR_SURFACE_LOST_KHR;
+
+       if (!wsi->sw) {
+          /* Free the command buffers recording the drawable present, in case
+@@ -691,7 +878,7 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
+       p_atomic_set(&image->slot_in_use, 0u);
+    }
+
+-   return VK_SUCCESS;
++   return result;
+ }
+
+ static void
+@@ -731,12 +918,26 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+
+    struct wsi_metal_image *image = &chain->images[image_index];
+
++   /* wsi_common_queue_present waits for the software-WSI copy fence
++    * before calling us. Unlock to publish the new IOSurface contents. */
++   bool from_pages = image->pages_locked;
++   bool unlocked = wsi_metal_finish_pages(image);
++   if (!unlocked || !wsi_metal_layer_kept_device(chain->surface->pLayer, chain->blit_context)) {
++      /* The fallback queue also belongs to the old device. Recreate on the
++       * new layer device instead of mixing commands and textures across GPUs. */
++      wsi_metal_release_drawable(image->drawable);
++      image->drawable = NULL;
++      p_atomic_set(&image->slot_in_use, 0u);
++      return unlocked ? VK_ERROR_OUT_OF_DATE_KHR : VK_ERROR_SURFACE_LOST_KHR;
++   }
+    if (!wsi_chain->present_wait_enabled)
+       present_id = 0;
+    if (present_id)
+       wsi_metal_retain_present_info(chain->present_info);
+
+-   if (wsi_chain->wsi->sw) {
++   if (!from_pages && wsi_chain->wsi->sw) {
++      if (chain->trace_pages)
++         p_atomic_inc(&chain->fallback_presents);
+       if (!image->blit_image) {
+          image->blit_image = wsi_metal_create_blit_image(chain->blit_context,
+             image->base.cpu_map, image->base.sizes[0], (size_t)image->base.row_pitches[0] * chain->extent.height);
+@@ -756,6 +957,8 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+          return result;
+       }
+    } else {
++      if (from_pages && chain->trace_pages)
++         p_atomic_inc(&chain->page_presents);
+       if (present_id)
+          wsi_metal_layer_add_presented_handler(image->drawable, wsi_metal_present_complete,
+                                                chain->present_info, present_id);
+@@ -893,8 +1096,14 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
+
++   if (chain->trace_pages)
++      fprintf(stderr, "Navi32 WSI: direct-pages=%llu fallback=%llu imports=%llu hits=%llu\n",
++              (unsigned long long)chain->page_presents, (unsigned long long)chain->fallback_presents,
++              (unsigned long long)chain->page_imports, (unsigned long long)chain->page_hits);
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       struct wsi_metal_image *image = &chain->images[i];
++      wsi_metal_finish_pages(image);
++      wsi_metal_forget_pages(chain, image);
+       if (image->drawable) {
+          wsi_metal_release_drawable(image->drawable);
+          image->drawable = NULL;
+@@ -999,6 +1208,18 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->current_image_index = 0;
+    chain->opaque_composition = opaque_composition;
+
++   VK_FROM_HANDLE(vk_physical_device, phys, wsi_device->pdevice);
++   if (debug_get_bool_option("MESA_NAVI32_WSI_DIRECT", false) && wsi_device->metal.get_service_registry_id &&
++      wsi_device->sw && chain->base.blit.type == WSI_SWAPCHAIN_BUFFER_BLIT &&
++      phys->properties.vendorID == 0x1002 && phys->properties.deviceID == 0x747e &&
++      phys->properties.driverID == VK_DRIVER_ID_MESA_RADV && phys->supported_extensions.EXT_external_memory_host &&
++      (chain->vk_format == VK_FORMAT_B8G8R8A8_UNORM || chain->vk_format == VK_FORMAT_B8G8R8A8_SRGB) &&
++      !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) && pCreateInfo->imageArrayLayers == 1) {
++      chain->direct_device = wsi_metal_matched_device(metal_surface->pLayer,
++         wsi_device->metal.get_service_registry_id(device));
++   }
++   chain->trace_pages = debug_get_bool_option("MESA_NAVI32_WSI_TRACE", false);
++
+    chain->present_info = wsi_metal_create_present_info();
+    if (chain->present_info == NULL) {
+       result = VK_ERROR_OUT_OF_HOST_MEMORY;
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
+index 0d7f6977ffb..794a4a00949 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -15,6 +15,24 @@
+
+ typedef void CAMetalDrawable;
+
++/* A retained, CPU-locked, single-plane BGRA drawable owned by this process. */
++struct wsi_metal_surface_pages {
++   void *surface;
++   void *base;
++   uint64_t size;
++   uint32_t stride;
++};
++
++uint64_t wsi_metal_matched_device(const CAMetalLayer *layer, uint64_t render_service);
++
++uint32_t wsi_metal_drawable_surface_id(CAMetalDrawable *ptr, uint64_t device_registry);
++
++bool
++wsi_metal_lock_surface_pages(CAMetalDrawable *drawable, uint64_t device_registry, VkFormat format,
++                             VkExtent2D extent, struct wsi_metal_surface_pages *pages);
++bool wsi_metal_unlock_surface_pages(void *surface);
++void wsi_metal_release_surface_pages(void *surface);
++
+ void
+ wsi_metal_layer_size(const CAMetalLayer *metal_layer,
+    uint32_t *width, uint32_t *height);
+@@ -47,6 +65,9 @@ wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
+ struct wsi_metal_layer_blit_context;
+ struct wsi_metal_blit_image;
+
++bool wsi_metal_layer_kept_device(const CAMetalLayer *layer,
++                                 struct wsi_metal_layer_blit_context *context);
++
+ struct wsi_metal_blit_image *
+ wsi_metal_create_blit_image(struct wsi_metal_layer_blit_context *context,
+                             void *mapping, size_t mapped_size, size_t data_size);
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 124c7036a8c..c237b0e9841 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -10,6 +10,8 @@
+
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <Metal/Metal.h>
++#import <IOSurface/IOSurface.h>
++#import <IOKit/IOKitLib.h>
+ #include <unistd.h>
+
+ void
+@@ -277,6 +279,105 @@ wsi_metal_layer_acquire_drawable(const CAMetalLayer *metal_layer)
+    }
+ }
+
++/* Both the Metal device and the Vulkan winsys expose their actual IOKit
++ * service. Compare the PCI ancestors, not the model name or the PCI SKU. */
++static uint64_t
++wsi_metal_pci_ancestor(uint64_t service_id)
++{
++   if (!service_id)
++      return 0;
++   io_registry_entry_t entry = IOServiceGetMatchingService(kIOMainPortDefault,
++                                                            IORegistryEntryIDMatching(service_id));
++   uint64_t result = 0;
++   while (entry) {
++      io_registry_entry_t parent = IO_OBJECT_NULL;
++      if (IOObjectConformsTo(entry, "IOPCIDevice"))
++         IORegistryEntryGetRegistryEntryID(entry, &result);
++      else
++         IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent);
++      IOObjectRelease(entry);
++      entry = parent;
++   }
++   return result;
++}
++
++uint64_t
++wsi_metal_matched_device(const CAMetalLayer *layer, uint64_t render_service)
++{
++   @autoreleasepool {
++      id<MTLDevice> metal = layer.device;
++      if (![metal isKindOfClass:NSClassFromString(@"NVMTLDevice")])
++         return 0;
++      uint64_t registry = metal.registryID;
++      uint64_t pci = wsi_metal_pci_ancestor(registry);
++      return pci && pci == wsi_metal_pci_ancestor(render_service) ? registry : 0;
++   }
++}
++
++uint32_t
++wsi_metal_drawable_surface_id(CAMetalDrawable *ptr, uint64_t device_registry)
++{
++   @autoreleasepool {
++      id<MTLTexture> texture = [(id<CAMetalDrawable>)ptr texture];
++      if (!device_registry || texture.device.registryID != device_registry)
++         return 0;
++      IOSurfaceRef surface = texture.iosurface;
++      return surface ? IOSurfaceGetID(surface) : 0;
++   }
++}
++
++bool
++wsi_metal_lock_surface_pages(CAMetalDrawable *ptr, uint64_t device_registry, VkFormat format,
++                             VkExtent2D extent, struct wsi_metal_surface_pages *pages)
++{
++   @autoreleasepool {
++      id<MTLTexture> texture = [(id<CAMetalDrawable>)ptr texture];
++      if (!texture || !device_registry || texture.device.registryID != device_registry ||
++          texture.width != extent.width || texture.height != extent.height ||
++          texture.textureType != MTLTextureType2D || texture.iosurfacePlane != 0)
++         return false;
++      MTLPixelFormat expected;
++      if (get_mtl_pixel_format(format, &expected) != VK_SUCCESS || texture.pixelFormat != expected)
++         return false;
++
++      IOSurfaceRef surface = texture.iosurface;
++      if (!surface || IOSurfaceGetPlaneCount(surface) != 0 ||
++          IOSurfaceGetPixelFormat(surface) != 'BGRA' ||
++          IOSurfaceGetWidth(surface) != extent.width || IOSurfaceGetHeight(surface) != extent.height ||
++          IOSurfaceGetBytesPerElement(surface) != 4 || IOSurfaceGetElementWidth(surface) != 1 ||
++          IOSurfaceGetElementHeight(surface) != 1)
++         return false;
++      size_t stride = IOSurfaceGetBytesPerRow(surface);
++      size_t size = IOSurfaceGetAllocSize(surface);
++      if (stride > UINT32_MAX || stride < (uint64_t)extent.width * 4 || stride % 4 ||
++          !stride || extent.height > size / stride)
++         return false;
++
++      /* On Navi32 the Metal consumer uploads the linear surface pages when the
++       * IOSurface seed changes. Acquire CPU ownership before writing them with
++       * the GPU and hold it until the copy fence has signalled. */
++      if (IOSurfaceLock(surface, 0, NULL) != kIOReturnSuccess)
++         return false;
++      pages->surface = (void *)CFRetain(surface);
++      pages->base = IOSurfaceGetBaseAddress(surface);
++      pages->stride = (uint32_t)stride;
++      pages->size = size;
++      return true;
++   }
++}
++
++bool
++wsi_metal_unlock_surface_pages(void *surface)
++{
++   return IOSurfaceUnlock((IOSurfaceRef)surface, 0, NULL) == kIOReturnSuccess;
++}
++
++void
++wsi_metal_release_surface_pages(void *surface)
++{
++   CFRelease((IOSurfaceRef)surface);
++}
++
+ void
+ wsi_metal_release_drawable(CAMetalDrawable *drawable_ptr)
+ {
+@@ -301,6 +402,12 @@ struct wsi_metal_layer_blit_context {
+    id<MTLCommandQueue> commandQueue;
+ };
+
++bool
++wsi_metal_layer_kept_device(const CAMetalLayer *layer, struct wsi_metal_layer_blit_context *context)
++{
++   return !context || layer.device == context->device;
++}
++
+ struct wsi_metal_blit_image {
+    id<MTLBuffer> buffer;
+    dispatch_group_t readers;
