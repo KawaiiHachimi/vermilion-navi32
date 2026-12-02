@@ -1,0 +1,249 @@
+From 57ab28cec51780706794b017d54d5d8a410ffcbc Mon Sep 17 00:00:00 2001
+From: Vermilion contributors <vermilion@example.invalid>
+Date: Thu, 3 Dec 2026 04:22:25 +0800
+Subject: [PATCH] radv/darwin: bound local heap headroom with Navi32 physical
+ pool reports
+
+---
+ src/amd/common/ac_linux_drm.c              |  6 ++++
+ src/amd/common/ac_linux_drm.h              |  3 ++
+ src/amd/common/darwin/ac_darwin_kext.c     | 25 ++++++++++++-
+ src/amd/common/darwin/ac_darwin_kext.h     | 11 ++++++
+ src/amd/common/darwin/test/acd_kext_test.c | 42 ++++++++++++++++++++--
+ src/amd/vulkan/radv_physical_device.c      | 16 +++++++++
+ 6 files changed, 99 insertions(+), 4 deletions(-)
+
+diff --git a/src/amd/common/ac_linux_drm.c b/src/amd/common/ac_linux_drm.c
+index 284f74cb530..195b69229d0 100644
+--- a/src/amd/common/ac_linux_drm.c
++++ b/src/amd/common/ac_linux_drm.c
+@@ -20,6 +20,7 @@
+
+ #ifdef HAVE_AMDGPU_DARWIN
+ #include "darwin/ac_darwin_drm.h"
++#include "darwin/ac_darwin_kext.h"
+ #endif
+
+ struct ac_drm_device {
+@@ -69,6 +70,11 @@ struct acd_kext *ac_drm_darwin_kext(ac_drm_device *dev, uint32_t *abi_minor)
+    return dev->is_darwin ? acd_device_kext(dev->ddev, abi_minor) : NULL;
+ }
+
++bool ac_drm_darwin_local_headroom(ac_drm_device *dev, uint64_t *high, uint64_t *visible)
++{
++   return dev && dev->is_darwin && acd_kext_local_headroom(acd_device_kext(dev->ddev, NULL), high, visible);
++}
++
+ /* Darwin-only: the kernel implements BoImportHost (ABI >= 1.9), so buffer_from_ptr works. */
+ bool ac_drm_darwin_has_userptr(ac_drm_device *dev);
+ bool ac_drm_darwin_has_userptr(ac_drm_device *dev)
+diff --git a/src/amd/common/ac_linux_drm.h b/src/amd/common/ac_linux_drm.h
+index 2c605a362fb..6fdb89da2e7 100644
+--- a/src/amd/common/ac_linux_drm.h
++++ b/src/amd/common/ac_linux_drm.h
+@@ -357,6 +357,9 @@ MESAPROC int ac_drm_device_initialize(int fd, bool is_virtio,
+                                   ac_drm_device **device_handle) TAIL;
+ MESAPROC struct util_sync_provider *ac_drm_device_get_sync_provider(ac_drm_device *dev) TAILPTR;
+ MESAPROC uintptr_t ac_drm_device_get_cookie(ac_drm_device *dev) TAIL;
++#ifdef HAVE_AMDGPU_DARWIN
++bool ac_drm_darwin_local_headroom(ac_drm_device *dev, uint64_t *high, uint64_t *visible);
++#endif
+ MESAPROC void ac_drm_device_deinitialize(ac_drm_device *dev) TAILV;
+ MESAPROC int ac_drm_device_get_fd(ac_drm_device *dev) TAIL;
+ MESAPROC int ac_drm_bo_set_metadata(ac_drm_device *dev, uint32_t bo_handle,
+diff --git a/src/amd/common/darwin/ac_darwin_kext.c b/src/amd/common/darwin/ac_darwin_kext.c
+index dcde2c5b3c1..59d57f2f7fc 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.c
++++ b/src/amd/common/darwin/ac_darwin_kext.c
+@@ -70,6 +70,7 @@ _Static_assert(N48N_GEM_DOMAIN_GTT == AMDGPU_GEM_DOMAIN_GTT && N48N_GEM_DOMAIN_V
+                N48N_GEM_PREEMPTIBLE == AMDGPU_GEM_CREATE_PREEMPTIBLE, "gem values");
+
+ struct acd_kext {
++   uint32_t build; /* set by the native handshake before the core is published */
+    struct acd_kext_ops ops;
+    void *ctx;
+ };
+@@ -275,7 +276,7 @@ acd_kext_hello(struct acd_kext *k, struct acd_hello *out)
+          return -EIO;
+       out->abi = (uint32_t)(sout[0] & 0xffff);
+       out->minor = with_minor ? (uint32_t)(sout[0] >> 16) : 0;
+-      out->build = (uint32_t)sout[1];
++      k->build = out->build = (uint32_t)sout[1];
+       out->max_ibs = (uint32_t)sout[2];
+       out->vmid = (uint32_t)sout[3];
+       return 0;
+@@ -294,6 +295,28 @@ acd_kext_query_info(struct acd_kext *k, struct n48n_info *info)
+    return sz == sizeof(*info) ? 0 : -EIO;
+ }
+
++_Static_assert(sizeof(struct acd_memory_report_v1) == 208, "Navi32 memory report v1");
++_Static_assert(offsetof(struct acd_memory_report_v1, visible_headroom) == 192, "Navi32 headroom wire offset");
++
++bool
++acd_kext_local_headroom(struct acd_kext *k, uint64_t *high, uint64_t *visible)
++{
++   if (!k || k->build < 170)
++      return false;
++   const uint64_t request = 0x504d0001u;
++   struct acd_memory_report_v1 r = {0};
++   size_t size = sizeof(r);
++   if (kcall(k, ACD_SEL_QUERY_INFO, &request, 1, NULL, 0, NULL, NULL, &r, &size) ||
++       size != sizeof(r) || r.version != 1 || r.eligible != 1 ||
++       r.visible.capacity > r.physical || r.high.capacity > r.physical - r.visible.capacity ||
++       r.visible.free_bytes > r.visible.capacity || r.high.free_bytes > r.high.capacity ||
++       r.visible_headroom > r.visible.free_bytes || r.high_headroom > r.high.free_bytes)
++      return false;
++   *high = r.high_headroom;
++   *visible = r.visible_headroom;
++   return true;
++}
++
+ int
+ acd_kext_read_regs(struct acd_kext *k, uint32_t dword_offset, uint32_t count, uint32_t *vals)
+ {
+diff --git a/src/amd/common/darwin/ac_darwin_kext.h b/src/amd/common/darwin/ac_darwin_kext.h
+index aa94f5f047d..4b23a47faff 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.h
++++ b/src/amd/common/darwin/ac_darwin_kext.h
+@@ -132,6 +132,17 @@ struct acd_hello {
+ };
+
+ int acd_kext_hello(struct acd_kext *k, struct acd_hello *out);
++/* The independent 208-byte Navi32 b170 snapshot. The query tag and wire
++ * fields match VermilionBoot/PhxMemoryReport.h. Nothing in legacy QueryInfo
++ * (including the Cobalt budget words) is repurposed. */
++struct acd_memory_report_v1 {
++   uint32_t version, eligible;
++   uint64_t physical, bar, mapped;
++   struct { uint64_t capacity, free_bytes, largest_extent; } visible, high;
++   uint64_t session[6], global[6], deferred, scanout_alias;
++   uint64_t visible_headroom, high_headroom;
++};
++bool acd_kext_local_headroom(struct acd_kext *k, uint64_t *high, uint64_t *visible);
+ int acd_kext_query_info(struct acd_kext *k, struct n48n_info *info);
+ int acd_kext_read_regs(struct acd_kext *k, uint32_t dword_offset, uint32_t count, uint32_t *vals);
+
+diff --git a/src/amd/common/darwin/test/acd_kext_test.c b/src/amd/common/darwin/test/acd_kext_test.c
+index f7799341903..3730a8005b7 100644
+--- a/src/amd/common/darwin/test/acd_kext_test.c
++++ b/src/amd/common/darwin/test/acd_kext_test.c
+@@ -43,6 +43,8 @@ struct fake {
+    uint64_t last_wait_rel;
+    unsigned wait_calls;
+    int first_refuse;
++   uint32_t reported_build;
++   struct acd_memory_report_v1 memory;
+ };
+
+ static int
+@@ -57,7 +59,7 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
+       for (uint32_t i = 0; i < nsin && i < 4; i++)
+          r->sin[i] = sin[i];
+       r->stinsz = stinsz;
+-      memcpy(r->stin, stin, stinsz < sizeof(r->stin) ? stinsz : sizeof(r->stin));
++      if (stinsz) memcpy(r->stin, stin, stinsz < sizeof(r->stin) ? stinsz : sizeof(r->stin));
+    }
+    if (f->first_refuse) {
+       f->first_refuse = 0;
+@@ -80,9 +82,13 @@ fake_call(void *ctx, uint32_t sel, const uint64_t *sin, uint32_t nsin, const voi
+       *nsout = 3;
+       break;
+    case ACD_SEL_HELLO:
+-      sout[0] = 1; sout[1] = 601; sout[2] = 64; sout[3] = 8;
++      sout[0] = 1; sout[1] = f->reported_build ? f->reported_build : 601; sout[2] = 64; sout[3] = 8;
+       *nsout = 4;
+       break;
++   case ACD_SEL_QUERY_INFO:
++      if (nsin == 1 && sin[0] == 0x504d0001u && *stoutsz == sizeof(f->memory))
++         memcpy(stout, &f->memory, sizeof(f->memory));
++      break;
+    case ACD_SEL_BO_IMPORT_HOST:
+       sout[0] = 5; sout[1] = sin[1]; sout[2] = 0; sout[3] = N48N_PLACED_HOST_IMPORT;
+       *nsout = 4;
+@@ -441,7 +447,7 @@ test_import_host(void)
+ static void
+ test_service_class(void)
+ {
+-   CHECK(strcmp(acd_kext_service_class(), "Navi48Bringup") == 0); /* the default is unchanged */
++   CHECK(strcmp(acd_kext_service_class(), ACD_SERVICE_PHOENIX) == 0); /* the default is unchanged */
+    CHECK(acd_kext_set_service_class("Navi48Accelerator") == 0);
+    CHECK(strcmp(acd_kext_service_class(), "Navi48Accelerator") == 0);
+    CHECK(acd_kext_set_service_class("Navi48Bringup") == 0);
+@@ -464,6 +470,35 @@ test_service_class(void)
+    CHECK(strcmp(ACD_SERVICE_BRINGUP, "Navi48Bringup") == 0 && strcmp(ACD_SERVICE_ACCELERATOR, "Navi48Accelerator") == 0);
+ }
+
++static void
++test_local_headroom(void)
++{
++   struct fake f;
++   struct acd_kext *k = mk(&f);
++   struct acd_hello hello;
++   uint64_t high = 0, visible = 0;
++   f.reported_build = 169;
++   CHECK(acd_kext_hello(k, &hello) == 0);
++   unsigned before = f.ncalls;
++   CHECK(!acd_kext_local_headroom(k, &high, &visible) && f.ncalls == before);
++   f.reported_build = 170;
++   CHECK(acd_kext_hello(k, &hello) == 0);
++   f.memory = (struct acd_memory_report_v1){.version = 1, .eligible = 1, .physical = 16384,
++      .visible = {672, 600, 550}, .high = {15248, 13000, 10000}, .visible_headroom = 600, .high_headroom = 6144};
++   CHECK(acd_kext_local_headroom(k, &high, &visible) && high == 6144 && visible == 600);
++   f.memory.visible_headroom = 0;
++   CHECK(acd_kext_local_headroom(k, &high, &visible) && high == 6144 && visible == 0);
++   f.memory.eligible = 0;
++   CHECK(!acd_kext_local_headroom(k, &high, &visible));
++   f.memory.eligible = 1;
++   f.memory.visible_headroom = 601;
++   CHECK(!acd_kext_local_headroom(k, &high, &visible));
++   f.memory.visible_headroom = 0;
++   f.memory.physical = 672;
++   CHECK(!acd_kext_local_headroom(k, &high, &visible));
++   acd_kext_destroy(k);
++}
++
+ int
+ main(void)
+ {
+@@ -476,6 +511,7 @@ main(void)
+    test_import_host();
+    test_scanx_call();
+    test_service_class();
++   test_local_headroom();
+    printf("acd_kext_test: %d checks, %d failures\n", checks, failures);
+    return failures != 0;
+ }
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 375c65e73e9..48559ebd40c 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -3459,6 +3459,13 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
+          memoryBudget->heapBudget[vram_vis_heap_idx] = vram_vis_free_space + vram_vis_internal_usage;
+          memoryBudget->heapUsage[vram_vis_heap_idx] = vram_vis_internal_usage;
+       } else {
++#ifdef HAVE_AMDGPU_DARWIN
++         uint64_t high_headroom = 0, visible_headroom = 0;
++         const bool limit_local = pdev->vk.properties.deviceID == 0x747e &&
++            pdev->heaps == (RADV_HEAP_VRAM | RADV_HEAP_GTT | RADV_HEAP_VRAM_VIS) &&
++            debug_get_bool_option("RADV_NAVI32_PHYSICAL_BUDGET", false) &&
++            ac_drm_darwin_local_headroom(pdev->drm_device, &high_headroom, &visible_headroom);
++#endif
+          unsigned mask = pdev->heaps;
+          unsigned heap = 0;
+          while (mask) {
+@@ -3487,6 +3494,15 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
+             uint64_t free_space = pdev->memory_properties.memoryHeaps[heap].size -
+                                   MIN2(pdev->memory_properties.memoryHeaps[heap].size, total_usage);
+
++#ifdef HAVE_AMDGPU_DARWIN
++            /* Bound only the new local allocation allowance. The process's
++             * Vulkan heap usage remains logical. Each disjoint pool contributes
++             * to one heap, and a valid zero headroom stays zero. */
++            if (limit_local && type == RADV_HEAP_VRAM)
++               free_space = MIN2(free_space, high_headroom);
++            if (limit_local && type == RADV_HEAP_VRAM_VIS)
++               free_space = MIN2(free_space, visible_headroom);
++#endif
+             memoryBudget->heapBudget[heap] = free_space + internal_usage;
+             memoryBudget->heapUsage[heap] = internal_usage;
+             ++heap;

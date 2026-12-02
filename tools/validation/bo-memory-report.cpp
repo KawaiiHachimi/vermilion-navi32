@@ -9,6 +9,8 @@
 #include <initializer_list>
 #include <cstdlib>
 #include <sys/mman.h>
+#include <poll.h>
+#include <unistd.h>
 
 struct Session {
     io_connect_t connection = IO_OBJECT_NULL;
@@ -116,9 +118,33 @@ static bool check(const Session &s, const phxn_memory_report &before) {
     return ok && s.memory(released) == KERN_SUCCESS && !memcmp(released.session, before.session, sizeof(before.session));
 }
 
+// Hold a small visible extent while a different client queries its Vulkan
+// budget. Close stdin (or send a byte) to release. The timeout bounds a test
+// whose controller exits unexpectedly. There is no CPU map or application
+// command submission; the driver performs its usual allocation clear.
+static bool holdVisible(const Session &s, const phxn_memory_report &before) {
+    constexpr uint64_t size = 16ull << 20;
+    if (!before.local_eligible || before.visible_headroom < size || before.visible.largest_extent < size) return false;
+    const phxn_gem_create_in req = {size, 4096, PHX_AMDGPU_GEM_DOMAIN_VRAM, PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED};
+    uint64_t out[4]; uint32_t n = 4;
+    if (IOConnectCallMethod(s.connection, PHXN_SEL_BOCREATE, nullptr, 0, &req, sizeof(req), out, &n, nullptr, nullptr) ||
+        n != 4) return false;
+    phxn_memory_report held{}, after{};
+    bool ok = s.memory(held) == KERN_SUCCESS && held.session[PHXN_LOCAL_VISIBLE] == before.session[PHXN_LOCAL_VISIBLE] + size;
+    if (ok) {
+        std::puts("READY: peer holds 16777216 physical visible VRAM bytes");
+        std::fflush(stdout);
+        struct pollfd gate = {STDIN_FILENO, POLLIN, 0};
+        ok = poll(&gate, 1, 30000) > 0;
+    }
+    ok = IOConnectCallScalarMethod(s.connection, PHXN_SEL_BOFREE, out, 1, nullptr, nullptr) == KERN_SUCCESS && ok;
+    return s.memory(after) == KERN_SUCCESS && ok && !memcmp(after.session, before.session, sizeof(before.session));
+}
+
 int main(int argc, char **argv) {
-    if (argc > 2 || (argc == 2 && strcmp(argv[1], "--check"))) {
-        std::fprintf(stderr, "usage: %s [--check]\n", argv[0]); return 2;
+    const bool hold = argc == 2 && !strcmp(argv[1], "--hold-visible");
+    if (argc > 2 || (argc == 2 && !hold && strcmp(argv[1], "--check"))) {
+        std::fprintf(stderr, "usage: %s [--check|--hold-visible]\n", argv[0]); return 2;
     }
     Session s; phxn_info info{}; phxn_memory_report report{};
     if (!s.open() || !s.legacy(info)) { std::fprintf(stderr, "N48N connection or legacy query unavailable\n"); return 1; }
@@ -134,6 +160,7 @@ int main(int argc, char **argv) {
     }
     show(report);
     if (argc != 2) return 0;
+    if (hold) return holdVisible(s, report) ? 0 : 1;
     bool pass = check(s, report);
     std::printf("Session placement / peer isolation / release: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;

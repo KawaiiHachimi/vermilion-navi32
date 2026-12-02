@@ -38,3 +38,40 @@ Run it under an ordinary process name to verify the system-backed compatibility
 domains. For the local-pool case, run the same test binary under an **already
 qualified benchmark name** in a temporary directory, with sufficient space in
 both pools. Leave the desktop and the configured process list in place.
+
+## Vulkan allocations
+
+RADV's Darwin winsys shares one native core across the process, including the
+wrapper used to query `VK_EXT_memory_budget`. Patch 0023 keys Mesa's logical
+allocation tracker to that core, so `heapUsage` observes device allocations and
+their release across those wrappers. The counters keep Vulkan's chosen heaps
+even when the native BO is backed by a different physical class.
+
+With patch 0024, `RADV_NAVI32_PHYSICAL_BUDGET=1` also limits incremental
+`heapBudget` on the qualified RX 7800 XT. For each distinct high and visible
+heap, reported growth is the lower of RADV's original free allowance and that
+pool's `headroom` from the native session, bounded by the fixed heap size.
+An available allowance of zero remains zero. GTT, declarations of heap size,
+allocations themselves and admission limits are unaffected. Older kernels,
+unqualified sessions and other heap layouts use the existing allowance.
+The flag is off by default. A memory-properties query is a point-in-time
+estimate and does not reserve RAM or VRAM.
+
+```sh
+xcrun clang -arch x86_64 -O2 -I"$MESA_DIR/include" \
+  tools/validation/vulkan-memory-budget.c -o /tmp/vkbench
+/tmp/vkbench /path/to/libvulkan_radeon.dylib
+RADV_NAVI32_PHYSICAL_BUDGET=1 /tmp/vkbench /path/to/libvulkan_radeon.dylib
+```
+
+This probe uses the selected ICD directly. It allocates 16 MiB on each heap
+without submitting application commands and checks usage before, during and after.
+The kernel still clears allocations as usual.
+Use `--observe` on an old ICD to retain its reported counters when they fail
+the regression check.
+
+For a cross-client control, run a qualified copy of `bo-memory-report --hold-visible` with stdin connected, and wait for its `READY` message. It
+holds exactly 16 MiB of verified physical visible VRAM, for up to 30 seconds.
+Run the Vulkan budget probe in another qualified process before and during
+the hold, then send a byte or close stdin and repeat after release. The
+holder verifies its session counters return to their starting values.

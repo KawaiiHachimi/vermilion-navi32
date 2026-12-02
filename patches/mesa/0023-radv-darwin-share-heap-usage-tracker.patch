@@ -1,0 +1,77 @@
+From b9f8ad5ebdda8e0221aad3af4934fa04bd0ec14d Mon Sep 17 00:00:00 2001
+From: Vermilion contributors <vermilion@example.invalid>
+Date: Thu, 3 Dec 2026 04:21:38 +0800
+Subject: [PATCH] radv/darwin: share allocation tracker across wrappers of the
+ same native core
+
+---
+ src/amd/common/ac_linux_drm.c                     | 4 ++++
+ src/amd/common/darwin/ac_darwin_drm.c             | 9 +++++++++
+ src/amd/common/darwin/ac_darwin_drm.h             | 1 +
+ src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c | 6 +++---
+ 4 files changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/src/amd/common/ac_linux_drm.c b/src/amd/common/ac_linux_drm.c
+index 9c3b0716b45..284f74cb530 100644
+--- a/src/amd/common/ac_linux_drm.c
++++ b/src/amd/common/ac_linux_drm.c
+@@ -146,6 +146,10 @@ struct util_sync_provider *ac_drm_device_get_sync_provider(ac_drm_device *dev)
+
+ uintptr_t ac_drm_device_get_cookie(ac_drm_device *dev)
+ {
++#ifdef HAVE_AMDGPU_DARWIN
++   if (dev->is_darwin)
++      return acd_device_cookie(dev->ddev);
++#endif
+    return (uintptr_t) dev->adev;
+ }
+
+diff --git a/src/amd/common/darwin/ac_darwin_drm.c b/src/amd/common/darwin/ac_darwin_drm.c
+index 3e8f3e123b4..ef1acfe0510 100644
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -310,6 +310,15 @@ acd_native_handshake(struct acd_kext *kext, const struct amdgpu_device *canned,
+    return 0;
+ }
+
++/* Each VkDevice and the physical-device budget query use different wrappers
++ * around the same native core. RADV's process allocation tracker needs that
++ * shared identity; HOST_BO stand-ins keep separate private cores. */
++uintptr_t
++acd_device_cookie(acd_device_handle dev)
++{
++   return (uintptr_t)dev->core;
++}
++
+ struct acd_kext *
+ acd_device_kext(acd_device_handle dev, uint32_t *abi_minor)
+ {
+diff --git a/src/amd/common/darwin/ac_darwin_drm.h b/src/amd/common/darwin/ac_darwin_drm.h
+index 63da9c46192..5db76fe04e8 100644
+--- a/src/amd/common/darwin/ac_darwin_drm.h
++++ b/src/amd/common/darwin/ac_darwin_drm.h
+@@ -42,6 +42,7 @@ int acd_ioctl(acd_device_handle dev, unsigned cmd_index, void *data, unsigned si
+ struct acd_kext;
+ struct acd_kext *acd_device_kext(acd_device_handle dev, uint32_t *abi_minor);
+
++uintptr_t acd_device_cookie(acd_device_handle dev);
+ const char *acd_get_marketing_name(acd_device_handle dev);
+ int acd_query_sw_info(acd_device_handle dev, enum amdgpu_sw_info info, void *value);
+ int acd_va_range_alloc(acd_device_handle dev, enum amdgpu_gpu_va_range va_range_type,
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
+index cf7ab40d9c4..9e3952f6c03 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
+@@ -393,9 +393,9 @@ radv_amdgpu_winsys_query_heap_info(ac_drm_device *dev, struct radeon_winsys_heap
+       return -1;
+
+    /* Allocated memory for the current process. */
+-   heap_info->allocated_vram = alloc_tracker->allocated_vram;
+-   heap_info->allocated_vram_vis = alloc_tracker->allocated_vram_vis;
+-   heap_info->allocated_gtt = alloc_tracker->allocated_gtt;
++   heap_info->allocated_vram = p_atomic_read_relaxed(&alloc_tracker->allocated_vram);
++   heap_info->allocated_vram_vis = p_atomic_read_relaxed(&alloc_tracker->allocated_vram_vis);
++   heap_info->allocated_gtt = p_atomic_read_relaxed(&alloc_tracker->allocated_gtt);
+
+    /* VRAM usage. */
+    r = ac_drm_query_heap_info(dev, AMDGPU_GEM_DOMAIN_VRAM, 0, &heap_vram);
