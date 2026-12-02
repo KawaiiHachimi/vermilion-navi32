@@ -48,6 +48,18 @@ typedef int (*nvmtl_lower_ex_fn)(const uint8_t *, size_t, uint32_t, uint8_t **, 
 static nvmtl_lower_ex_fn xlate_lower_ex;
 static nvmtl_translate_fn xlate;
 static char gXlateTag[80] = "untagged";
+// Cache keys are persisted as lowercase, two hex digits per SHA-256 byte.
+static void nvmtl_sha256_hex(const uint8_t digest[CC_SHA256_DIGEST_LENGTH],
+                             char hex[2 * CC_SHA256_DIGEST_LENGTH + 1])
+{
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        hex[2 * i] = digits[digest[i] >> 4];
+        hex[2 * i + 1] = digits[digest[i] & 0xf];
+    }
+    hex[2 * CC_SHA256_DIGEST_LENGTH] = '\0';
+}
+
 static void nvmtl_translator_cache_tag(const char *path, char *tag, size_t capacity) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     CC_SHA256_CTX context; CC_SHA256_Init(&context);
@@ -65,7 +77,7 @@ static void nvmtl_translator_cache_tag(const char *path, char *tag, size_t capac
     if (complete) {
         uint8_t digest[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_Final(digest, &context);
         char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
-        for (size_t i = 0; i < sizeof digest; ++i) snprintf(hex + 2*i, 3, "%02x", digest[i]);
+        nvmtl_sha256_hex(digest, hex);
         snprintf(tag, capacity, "sha256-%s", hex);
     } else {
         snprintf(tag, capacity, "private-%d-%llx", getpid(),
@@ -402,7 +414,7 @@ static NSString *nvmtl_spvcache_path_digest(const unsigned char h[CC_SHA256_DIGE
         });
     });
     char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+    nvmtl_sha256_hex(h, hex);
     nvmtl_spvcache_trim_async(d);
     return [d stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.%@.%s.c3.spv", hex, stage, gXlateTag]];
 }
@@ -475,7 +487,7 @@ static NSString *nvmtl_spvcache_memo_key_air(NVMTLAirDigest *ad, NSData *tail, N
     CC_SHA256_Update(&c, tail.bytes, (CC_LONG)tail.length);
     CC_SHA256_Final(h, &c);
     char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+    nvmtl_sha256_hex(h, hex);
     return [NSString stringWithFormat:@"memo:%s.%@.%s", hex, stage, gXlateTag];
 }
 /* Cache-file contents kept in memory, by file name. The name is the content digest plus the translator tag, so an entry is the
@@ -497,7 +509,7 @@ static NSString *nvmtl_aircache_path(NSData *air) {
     unsigned char h[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(air.bytes, (CC_LONG)air.length, h);
     char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+    nvmtl_sha256_hex(h, hex);
     return [[nvmtl_aircache_dir() stringByAppendingPathComponent:@(hex)] stringByAppendingPathExtension:
             nvmtl_air_unroll_wanted(air) ? @"u2.ll" : @"ll"];
 }
