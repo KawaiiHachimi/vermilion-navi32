@@ -2197,6 +2197,7 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  void *park_h[2][NVMTL_NSAMP], *park_saved[2][NVMTL_NSAMP]; } nvmtl_bindtable;
 
 static VkDescriptorSetLayout g_setLayout;
+static VkDescriptorSet g_emptyStageSet;
 #define NVMTL_MAX_POOLS 64
 static VkDescriptorPool      g_descPools[NVMTL_MAX_POOLS];
 static unsigned              g_ndescPools;
@@ -2532,6 +2533,11 @@ static int ensure_descriptors_locked(void)
           NVMTL_NBIND, NVMTL_NBUF - 1, NVMTL_NBUF, NVMTL_NBUF + NVMTL_NTEX - 1, NVMTL_NBUF + NVMTL_NTEX, NVMTL_ADDRESS_BINDING - 1);
     nvlog("vk: + address table at %d, storage textures %d-%d (dummy %s)", NVMTL_ADDRESS_BINDING_NUMBER,
           NVMTL_STEX_BINDING_NUMBER, NVMTL_STEX_BINDING_NUMBER + NVMTL_NSTEX - 1, g_dummyStex.view ? "ok" : "MISSING");
+    // Resource-free stages share this immutable set for the device lifetime.
+    // If the optional allocation fails, normal per-command allocation still works.
+    VkDescriptorSetAllocateInfo empty = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_descPools[0], 1, &g_setLayout };
+    if (pvkAllocateDescriptorSets(g_dev, &empty, &g_emptyStageSet) != VK_SUCCESS)
+        g_emptyStageSet = VK_NULL_HANDLE;
     g_descriptor_state = 1;
     return 0;
 }
@@ -3109,6 +3115,13 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     const uint64_t all[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
     const uint64_t *pm = p->bmask_ok ? p->bmask : p->gmask_ok ? p->gmask[which] : all;
     uint32_t hi = p->stex_hi[which];
+    if (!hi && !(pm[0] | pm[1] | pm[2] | pm[3]) && g_emptyStageSet) {
+        // Keep the command's last populated set intact for a later pipeline.
+        c->dyn_out[which] = 0;
+        c->tab_out[which] = NULL;
+        c->dynb_mask[which] = 0;
+        return g_emptyStageSet;
+    }
     if (!t) {
         // A missing CPU binding table means all resources are unbound. The
         // same reflected slots need dummy descriptors as in the cached path.
