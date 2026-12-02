@@ -2,9 +2,9 @@
 
 ## Installed boot driver
 
-The 16 GiB RX 7800 XT on macOS 26.7.3 (25G342) booted b169 from external OpenCore. Both EFI loaders and the enabled b167 kext matched the board distribution before the change. The owner identified the boot medium and confirmed physical recovery. Only the executable in VermilionBoot.kext changed. The previous bundle is saved on the external EFI under `EFI/Navi32-Recovery/b167-before-b169/VermilionBoot.kext` and separately on the Data volume. The b167 executable SHA-256 is `4470dbd80bcb5ed537fddb364f35150193528523084bd5b14addbf899c1d23af`.
+The 16 GiB RX 7800 XT on macOS 26.7.3 (25G342) booted b169 from external OpenCore. Both EFI loaders and the enabled b167 kext matched the board distribution before the change. The owner identified the boot medium and confirmed physical recovery. Only the executable in VermilionBoot.kext changed. The previous bundle is saved on the external EFI under `EFI/Navi32-Recovery/b167-before-b169/VermilionBoot.kext` and on the Data volume at `~/vermilion-rollback/navi32-b167-before-b169/VermilionBoot.kext`. Both backup binaries and property lists were verified. The b167 executable SHA-256 is `4470dbd80bcb5ed537fddb364f35150193528523084bd5b14addbf899c1d23af`.
 
-Readback after remount and a clean rebuild from the integrated source both produced b169 SHA-256 `bdaef9267ab26da3313359e6721f0d9f358ba7934b0b6543276bff4968aa0ca5`. IORegistry reported build 169. The daemon observed a cold GPU, the accelerated desktop passed its 120-second watch and the boot flag was rearmed. VRAM self-test was 1. The installed system Metal executable remained the November 27 build throughout these tests.
+Readback after remount and a clean rebuild from the integrated source both produced b169 SHA-256 `bdaef9267ab26da3313359e6721f0d9f358ba7934b0b6543276bff4968aa0ca5`. IORegistry reported build 169. The daemon observed a cold GPU, the accelerated desktop passed its 120-second watch and the boot flag was rearmed. VRAM self-test was 1. After the offline workloads, a second restart again passed the full desktop watch and rearmed the boot flag. A fresh process repeated the 1 GiB check on that boot, including eight readback windows and a measured 1,024 MiB rise in high-pool usage. The installed system Metal executable remained the November 27 build throughout these tests.
 
 ## Large private Metal buffers
 
@@ -20,6 +20,12 @@ b169 sizes each CP DMA fill to the packet capacity of its IB slot, waits for the
 A further 640 MiB allocation passed all six boundary checks during an eight-second copy benchmark holding two 384 MiB buffers. The copy workload completed 2,094 frames with zero GPU errors. High-pool usage returned to 85 MiB after both processes exited.
 
 The high pool started at 85 MiB. All four runs had zero clear failures, placement fallbacks and quarantined ranges. Display transaction failures, surface GPU wait timeouts and page-flip timeouts stayed at zero through the offline suites. These measurements establish allocation and retirement across multiple slots. The exact size and caller of a failure in the earlier b167 Geekbench snapshots remain unknown. See the [old counters and score controls](2026-12-03-navi32-placement-and-submit.md).
+
+## Geekbench on the second boot
+
+Geekbench 7.1.0 completed all 11 Metal workloads with the installed November 27 plugin and the qualified worker in the local-VRAM list. The CLI exited successfully, returned 85,249 and supplied the public [Geekbench result](https://browser.geekbench.com/v7/gpu/462455). The result page returned HTTP 403 to our automated reader. The monitor observed completion after approximately 175 seconds with four-second polling.
+
+Across the run, 1,606 successful clears covered approximately 4,640 MiB. The cumulative integer-microsecond averages bound successful clear time at 0.232–0.235 seconds. Clear failures, system-memory fallbacks, quarantined ranges, display transaction failures, surface waits timing out and page-flip timeouts all stayed at zero. High-pool use was 87 MiB before and 84 MiB after the run. The earlier clean b167 run with the same system plugin scored 82,291 and added one failed clear, one fallback and one quarantined range. This single b169 score is insufficient to estimate a repeatable Geekbench speedup.
 
 ## CPU texture transfers
 

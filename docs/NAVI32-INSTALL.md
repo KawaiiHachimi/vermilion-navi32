@@ -23,9 +23,16 @@ MKSDK=/path/to/MacKernelSDK ASIC=navi32 python3 scripts/build/kexts.py
 
 Both bundles are in `build/`. The boot build uses the local generated `phx_c3_image.inc` or generates its firmware input from `dcn_3_2_0_dmcub.bin` in `PHX_FW` (default `~/gpu/fw/navi32`).
 
-Copy `build/VermilionBoot.kext` to `EFI/OC/Kexts/`, `chown -R root:wheel`, `chmod 755`, `sync`, reboot. Prove it:
-`ioreg -l | grep phx-build` reports the build number, and after a squat boot `ioreg -rc PhxFBSquatter` is non-empty
-until the desktop is up.
+For a boot-driver-only update, pass `boot` to the same build command. Identify the ESP used by OpenCore on this machine, check its enabled `Kernel/Add` entry, and save the existing `EFI/OC/Kexts/VermilionBoot.kext` outside that directory. Keep a copy accessible from the EFI for recovery. Install the new bundle at the enabled path, sync and verify its executable hash after remounting. A boot-driver-only update uses the existing Auxiliary Kernel Collection.
+
+After restarting, read the loaded build and placement state:
+
+```sh
+ioreg -r -c PhxBringup -d 1 -l | grep '"phx-build"'
+sysctl debug.phxbo_vram_selftest debug.phxbo_vram_stat
+```
+
+On the RX 7800 XT test machine, build 169 and self-test 1 were followed by verified private allocations up to 1 GiB. The [hardware record](../.agents/findings/2026-12-03-navi32-b169-and-draw-batches.md) gives the tested hashes, rollback location and acceptance results.
 
 ## 2. Install the accelerator in the Auxiliary Kernel Collection
 
