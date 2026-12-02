@@ -44,6 +44,12 @@ VULKAN_HEADERS=/path/to/Vulkan-Headers/include \
   sh scripts/build/plugin.sh --stage-bundle /path/to/template/NVMTLDriver.bundle build/staged/NVMTLDriver.bundle
 ```
 
+On the RX 7800 XT machine, test the staged bundle through a process-local Metal device before upgrading:
+
+```sh
+sh scripts/test/metal.sh build/staged/NVMTLDriver.bundle
+```
+
 The no-argument build writes the standalone executable to `VERMILION_OUT` for driver development. Staging builds the x86_64 executable with `NVMTL_RELEASE=1`, copies the template's plist, libraries and resources, and verifies the ad-hoc signature of the resulting bundle. Choose a new output path for each build you want to keep. The template supplies the translator and any bundled decoders. The board's PostInstall template requires the AIR reader described in [the Navi 32 install guide](NAVI32-INSTALL.md#5-the-air-reader-windowserver-needs-it). RADV lives alongside the bundle.
 
 ## Tests (no hardware)
