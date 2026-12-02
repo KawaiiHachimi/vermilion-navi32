@@ -22,8 +22,7 @@
 // VKBENCH_DRIVER=<path> picks another library (a loader or an ICD; both entry points are tried).
 // Exit codes: 0 ok, 1 no Vulkan driver or device, 2 zerocheck found non-zero memory, 3 pipeline failed, 5 a Vulkan call or entry point failed, 64 usage
 // (metalbench's numbers; its 4, a GPU error, has no counterpart here: a failed call exits 5).
-// Build: scripts/build/vkbench.sh (macOS) or, on Linux,
-//   cc -O2 -I<Vulkan-Headers>/include -o vkbench tools/vkbench/vkbench.c -ldl -lm
+// Build on Linux or macOS with scripts/build/vkbench.sh. Set VULKAN_HEADERS for a standalone Vulkan include directory.
 #define VK_NO_PROTOTYPES 1
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>

@@ -37,12 +37,9 @@ Run the full API regressions against the exact signed release bundle. For applic
 Run the same source revision of `vkbench` on the physical RX 7800 XT under each OS. The runner selects vendor/device `1002:747e`, refuses missing or ambiguous matches, and requires the executable to confirm its selected PCI ID before submitting work. On macOS keep its executable name `vkbench` in the existing VRAM placement list. On Linux use the system Mesa RADV loader configuration. The `info` subcommand prints the selected GPU and driver; it does not create a GPU queue.
 
 ```sh
-# Build on macOS (set VULKAN_HEADERS to the Vulkan include directory).
+# Build on either OS. On macOS set VULKAN_HEADERS to the Vulkan include directory.
+# Linux uses the system headers and cc by default, or VULKAN_HEADERS and CC.
 sh scripts/build/vkbench.sh
-
-# Or build the same C source on Linux (the development headers must be installed).
-mkdir -p build
-cc -O2 -o build/vkbench tools/vkbench/vkbench.c -ldl -lm
 
 # Run separately on each OS, retaining the stdout logs.
 VKBENCH_SECONDS=4 VKBENCH_ROUNDS=3 sh scripts/test/baseline-vulkan.sh ./build/vkbench
