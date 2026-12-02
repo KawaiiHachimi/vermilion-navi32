@@ -244,12 +244,9 @@ device, and the boot falls back to the firmware framebuffer.**
   seen on the XTX machine, 2026-11-19). NullMoth's bundle carries an LLVM 21.1.8 build of it (Apache-2.0 with LLVM
   exception; zstd BSD) with its license files in `Contents/Resources/air-runtime`; `tools/phxctl/air_runtime_install.sh`
   installs it. The reference machine's copy came with NullMoth's bundle.
-- **`spirv-val`** (SPIRV-Tools). The translator validates every SPIR-V module it produces by running `spirv-val`
-  (`src/translator/translator/src/tools.rs`). It looks in `METAL2VULKAN_SPIRV_VAL` (an absolute path), then
-  `/opt/homebrew/opt/llvm/bin`, `/usr/local/opt/llvm/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, then `PATH`. From
-  the code, a missing `spirv-val` makes the translation return an error (not tested on a machine without it).
-  Homebrew's `spirv-tools` installs it into `/usr/local/bin` on an Intel Mac. Where the reference machine's copy comes
-  from is not recorded (unverified).
+- **`spirv-val`** is optional on the driver machine. The plugin calls the native translator through
+  `nvmtl_translate`; the wrapper returns SPIR-V directly. Install SPIRV-Tools when running the translator examples
+  or test cases that invoke the external validator.
 - **`/Library/GPUBundles/nvmtl/air-opt`**, an LLVM tool from Apple's Metal toolchain. The plugin spawns it only when
   it cannot read a shader's AIR in memory; it is an Apple binary and is not redistributed. Copy it from your own
   Xcode / Metal toolchain if you need it (unverified: how often the fallback is hit, and where the reference

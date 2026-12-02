@@ -87,7 +87,7 @@ validation, so an unsigned file - or one that pulls an unsigned `/opt/local` lib
 translates. Ten files is normal (`libLLVM`, `libffi`, `libedit`, `libz`, `libzstd`, `libxml2`, `libicu*`, `libiconv`,
 `libncurses`).
 
-`spirv-val` must be findable: `sudo ln -sf /opt/local/bin/spirv-val /usr/local/bin/spirv-val`.
+The Metal plugin calls the native translator directly. Install `spirv-val` on development machines for tools or tests that request external validation.
 
 ## 6. Permissions and allow list
 

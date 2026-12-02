@@ -29,6 +29,7 @@ crates pinned in `wrapper/Cargo.lock` (or `CARGO_NET_OFFLINE=true` with a filled
 `TRANSLATOR_TEST=1` also runs the wrapper's tests (they build SPIRV-Tools from source through the `spirv-tools` crate,
 which takes a while; a few tests are known to fail against newer validator rules).
 
-At run time the plugin hands the translator LLVM IR text, and the translator validates its output with `spirv-val`
-from SPIRV-Tools (found on the search path, or `METAL2VULKAN_SPIRV_VAL`; see `translator/README.md`). Neither
-`spirv-val` nor the plugin's `air-opt` tool is part of this repository ([docs/INSTALL.md](../../docs/INSTALL.md)).
+At run time the plugin hands the translator LLVM IR text through `nvmtl_translate`; that path does not run `spirv-val`.
+The translator's library entry points, examples and tests validate their output with `spirv-val` from SPIRV-Tools (found
+on the search path, or `METAL2VULKAN_SPIRV_VAL`; see `translator/README.md`). Neither `spirv-val` nor the plugin's
+`air-opt` tool is part of this repository ([docs/INSTALL.md](../../docs/INSTALL.md)).

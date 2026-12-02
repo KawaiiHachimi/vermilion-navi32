@@ -24,7 +24,8 @@ with a native Rust emitter and retained-SPIR-V passes.
 
 - Rust 1.87 or newer
 - `llvm-dis` when the input is AIR bitcode
-- `spirv-val` from SPIRV-Tools for product translation
+- `spirv-val` from SPIRV-Tools for the validated library entry points, the examples and the tests (the plugin's
+  `nvmtl_translate` path does not run it)
 
 Tool paths are found through the usual search path. Override an individual tool with
 `METAL2VULKAN_LLVM_DIS`, `METAL2VULKAN_SPIRV_VAL`, or the corresponding
