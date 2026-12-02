@@ -16,6 +16,7 @@ static int gBoVramSelftest = 0;         // last self-test: 0 never, 1 passed, < 
 static volatile SInt64 gVramClears, gVramClearBytes, gVramClearNs, gVramClearMaxNs, gVramClearFails, gVramFallbacks,
                        gVramNoSpace, gVramCpuMapRefused, gVramScanRefused, gVramLeaked;
 static bool gVramClearBroken = false;   // a clear that did not finish: no VRAM BO until the next boot
+static bool vramClearStopped() { return __atomic_load_n(&gVramClearBroken, __ATOMIC_ACQUIRE); }
 static volatile SInt64 gVramVisBos = 0;   // b159: CPU-visible VRAM BOs handed out
 
 // The pool's end, the lower of:
@@ -84,7 +85,7 @@ void PhxBringup::visReapLocked() {
 }
 
 uint64_t PhxBringup::vramVisAlloc(uint64_t bytes) {
-    if (!vramLock || gVramClearBroken)
+    if (!vramLock || vramClearStopped())
         return 0;
     IOLockLock(vramLock);
     uint64_t off = 0;
@@ -121,7 +122,7 @@ uint64_t PhxBringup::vramVisTotal() {
 }
 
 uint64_t PhxBringup::vramPoolAlloc(uint64_t bytes) {
-    if (!vramLock || gVramClearBroken)
+    if (!vramLock || vramClearStopped())
         return 0;
     IOLockLock(vramLock);
     const uint64_t off = vramPoolUpLocked() ? phxvram::alloc(*vpool, bytes) : 0;
@@ -141,23 +142,28 @@ void PhxBringup::vramPoolFree(uint64_t off, uint64_t bytes) {
 
 // The GPU fills [off, off + bytes) of VRAM with `value` and the call waits for it (at most 2 s per IB of up to
 // kClearChunk). The IB area is the kext's own, so clears are serialized (clearLock).
-static constexpr uint64_t kClearChunk = 1ull << 30;
 // navi32: the clear IB area is 2 MiB, used as 8 rotating slots. Rewriting the slot the CP is still reading is what
 // made every second fill in a boot stall (measured 2026-11-24: the first fill retires, the second never does -
 // at 150, 240, 352 and 512 MiB alike). One slot per call keeps the previous IB intact.
 static constexpr uint64_t kClearIbSlots = 8, kClearIbSlotBytes = PHX_VRAM_CLEARIB_SIZE / kClearIbSlots;
+static constexpr uint32_t kClearIbSlotDw = kClearIbSlotBytes / sizeof(uint32_t);
+static constexpr uint64_t kClearChunk = phxcpdma::maxFillBytes(kClearIbSlotDw) & ~(phxvram::kGranule - 1);
+static_assert(kClearChunk && phxcpdma::dwordsFor(kClearChunk) <= kClearIbSlotDw, "VRAM clear must fit one slot");
 static uint32_t gClearIbSlot;
-static uint32_t gVramFenceLost;   // navi32: fills whose fence never landed but whose data did
 IOReturn PhxBringup::vramFill(uint64_t off, uint64_t bytes, uint32_t value, uint64_t *nsOut) {
-    if (!clearLock || !fbAper || !gpuReady() || gVramClearBroken || (off & 3) || (bytes & 3) || !bytes ||
-        off + bytes > fbSize || fbAperLen < PHX_VRAM_CLEARIB_OFF + PHX_VRAM_CLEARIB_SIZE)
+    if (!clearLock || !fbAper || !gpuReady() || vramClearStopped() || (off & 3) || (bytes & 3) || !bytes ||
+        off > fbSize || bytes > fbSize - off || fbAperLen < PHX_VRAM_CLEARIB_OFF + PHX_VRAM_CLEARIB_SIZE)
         return kIOReturnNotReady;
     const uint64_t t0 = phxNowNs();
     IOReturn r = kIOReturnSuccess;
     IOLockLock(clearLock);
+    // Another caller can time out while this one is waiting for the slot lock.
+    if (vramClearStopped()) {
+        IOLockUnlock(clearLock);
+        return kIOReturnNotReady;
+    }
     for (uint64_t done = 0; done < bytes && r == kIOReturnSuccess;) {
         const uint64_t n = bytes - done > kClearChunk ? kClearChunk : bytes - done;
-        // compute queue first (the MEC syncs every CP DMA packet), the gfx queue when it is the only one
         // navi32: the gfx queue first. The MEC compute queue stopped fetching this path after two or three
         // submissions (wptr shadow correct, ring rptr stuck), while the MES-adopted gfx queue runs client
         // submissions indefinitely. CP DMA needs the ME for the sync form anyway (Mesa emits CP_SYNC only for
@@ -165,7 +171,7 @@ IOReturn PhxBringup::vramFill(uint64_t off, uint64_t bytes, uint32_t value, uint
         GpuQueue &q = gq[1].ready ? gq[1] : gq[0];
         const uint64_t ibOff = PHX_VRAM_CLEARIB_OFF + (gClearIbSlot++ % kClearIbSlots) * kClearIbSlotBytes;
         uint32_t *ib = reinterpret_cast<uint32_t *>(fbAper->getVirtualAddress() + ibOff);
-        const uint32_t dw = phxcpdma::fill(ib, static_cast<uint32_t>(kClearIbSlotBytes / 4), fbMcBase + off + done, n,
+        const uint32_t dw = phxcpdma::fill(ib, kClearIbSlotDw, fbMcBase + off + done, n,
                                            value, q.gfx);
         if (!dw) { r = kIOReturnInternalError; break; }
         __asm__ __volatile__("sfence" ::: "memory");   // BAR0 is write-combined (as gpuSubmit's ring writes)
@@ -175,41 +181,20 @@ IOReturn PhxBringup::vramFill(uint64_t off, uint64_t bytes, uint32_t value, uint
         r = gpuSubmitKernelIb(q, fbMcBase + ibOff, dw, &seq);
         if (r != kIOReturnSuccess)
             break;
-        const uint32_t bit = &q == &gq[0] ? 1u : 2u;
         const uint64_t ts = phxNowNs();
-        while (gpuRetiredMask(bit) < seq) {
+        while (!q.ready || queueFence(q) < seq) {
+            if (!q.ready) { r = kIOReturnNotReady; break; }
             if (phxNowNs() - ts > 2000000000ull) { r = kIOReturnTimeout; break; }
             if (phxNowNs() - ts < 200000ull) IODelay(10); else IOSleep(1);
         }
         if (r != kIOReturnSuccess) {
-            // navi32: the fence is not the only evidence. The fill may have run to completion while its RELEASE_MEM
-            // never landed (that is what every second fill in a boot looked like: the queue stays idle, the data is
-            // right). Read the destination back through BAR0 and accept the fill when the data is there; only a fill
-            // that did not write is a failure.
-            IOSleep(20);
-            const uint64_t check[] = {off + done, off + done + (n >> 1), off + done + n - 4};
-            bool landed = true;
-            for (unsigned ci = 0; ci < sizeof check / sizeof check[0] && landed; ci++) {
-                uint32_t got = 0;
-                if (vramRead(static_cast<uint32_t>(check[ci]), 1, &got) != kIOReturnSuccess || got != value) landed = false;
-            }
-            if (landed) {
-                gVramFenceLost++;
-                IOLog("PhxBringup: VRAM fill of %llu MiB at %llu MiB: fence lost (seq %llu, retired %llu) but the data landed: counted, fill used\n",
-                      n >> 20, (off + done) >> 20, seq, gpuRetiredMask(bit));
-                r = kIOReturnSuccess;
-                done += n;
-                continue;
-            }
-            // the IB area may still be read by the CP: never write it again in this boot
-            gVramClearBroken = true;
-            {
-                const volatile uint32_t *wb = reinterpret_cast<const volatile uint32_t *>(fbAper->getVirtualAddress() + q.wbOff);
-                IOLog("PhxBringup: VRAM fill of %llu MiB at %llu MiB did not finish in 2 s (seq %llu, retired %llu): VRAM BOs off; "
-                      "queue %s wptr %llu head %llu tail %llu doneEnd %llu hw rptr %u wb[0] 0x%x wb[4] 0x%x ibOff 0x%llx ib[0] 0x%x\n",
-                      n >> 20, (off + done) >> 20, seq, gpuRetiredMask(bit), q.gfx ? "gfx" : "compute",
-                      q.wptr, q.head, q.tail, q.doneEnd, wb[0], wb[0], wb[4], ibOff, ib[0]);
-            }
+            // Sampled destination words cannot prove completion of every packet
+            // or that the CP has stopped reading this slot. Quarantine the range
+            // and block subsequent clears until the next boot.
+            __atomic_store_n(&gVramClearBroken, true, __ATOMIC_RELEASE);
+            IOLog("PhxBringup: VRAM clear stopped: queue %s ready %d seq %llu fence %llu status 0x%x, chunk %llu bytes at %llu MiB\n",
+                  q.gfx ? "gfx" : "compute", q.ready, seq, q.ready ? queueFence(q) : 0ull,
+                  r, n, (off + done) >> 20);
             break;
         }
         done += n;
@@ -237,7 +222,7 @@ IOReturn PhxBringup::vramClear(uint64_t off, uint64_t bytes) {
 // INDIRECT_BUFFER at VMID 0 + the RELEASE_MEM fence, exactly as gpuSubmit writes them (gfx_v11_0_ring_emit_ib_*,
 // gfx_v11_0_ring_emit_fence); VMID 0 is how amdgpu runs its own IBs (the ring IB test). ibMc: an MC address in VRAM.
 IOReturn PhxBringup::gpuSubmitKernelIb(GpuQueue &q, uint64_t ibMc, uint32_t ibDw, uint64_t *seqOut) {
-    if (!q.ready || !ibDw || ibDw > 0xFFFFFu || (ibMc & 3))
+    if (!q.ready || !ibDw || ibDw > phxcpdma::kMaxIbDwords || (ibMc & 3))
         return kIOReturnBadArgument;
     const uint32_t need = 4 + 8;
     IOLockLock(gpuLock);
@@ -269,6 +254,7 @@ IOReturn PhxBringup::gpuSubmitKernelIb(GpuQueue &q, uint64_t ibMc, uint32_t ibDw
     q.wptr += k;
     q.fseq[q.tail & 63] = seq;
     q.fend[q.tail & 63] = q.wptr;
+    q.fvmid[q.tail & 63] = 0;  // this kernel IB runs in VMID 0
     q.fctx[q.tail & 63] = phxgputime::kNoCtx;   // b157: no stamps on the kext's own IB
     __asm__ __volatile__("" ::: "memory");
     q.tail = q.tail + 1;
@@ -385,7 +371,7 @@ int PhxBringup::vramStat(char *b, size_t cap) {
         "refused: CPU map %lld, scanout %lld; leaked ranges %lld\n"
         "CPU-visible pool (BAR0 %llu MiB) [%llu, %llu) MiB: used %llu MiB (peak %llu), allocs %llu frees %llu fails %llu, "
         "held by CPU maps %llu; BOs handed out %lld",
-        gBoVram, gBoVramProc[0] ? gBoVramProc : "-", gBoVramSelftest, gVramClearBroken ? 1 : 0,
+        gBoVram, gBoVramProc[0] ? gBoVramProc : "-", gBoVramSelftest, vramClearStopped() ? 1 : 0,
         base >> 20, end >> 20, used >> 20, peak >> 20, fr >> 20, big >> 20, ext, allocs, frees, fails, lost >> 10,
         c, static_cast<uint64_t>(gVramClearBytes) >> 20, c ? static_cast<uint64_t>(gVramClearNs) / c / 1000 : 0,
         static_cast<uint64_t>(gVramClearMaxNs) / 1000, (long long)gVramClearFails, (long long)gVramFallbacks,
@@ -396,7 +382,7 @@ int PhxBringup::vramStat(char *b, size_t cap) {
 
 // Is the calling process one of debug.phxbo_vram_proc, with VRAM BOs on?
 static bool phxBoVramProcOn() {
-    if (gBoVram != 1 || gBoVramSelftest != 1 || gVramClearBroken || !gBoVramProc[0])
+    if (gBoVram != 1 || gBoVramSelftest != 1 || vramClearStopped() || !gBoVramProc[0])
         return false;
     char me[32] = {0};
     proc_selfname(me, sizeof me);
@@ -431,7 +417,7 @@ static int phxBoVramSysctl SYSCTL_HANDLER_ARGS {
         return err;
     if (v != 0 && v != 1)
         return EINVAL;
-    if (v == 1 && (gBoVramSelftest != 1 || gVramClearBroken))
+    if (v == 1 && (gBoVramSelftest != 1 || vramClearStopped()))
         return EPERM;   // debug.phxbo_vram_selftest first, in this boot
     gBoVram = v;
     return 0;

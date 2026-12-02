@@ -22,8 +22,13 @@ constexpr uint32_t kHdrFill = (3u << 20) | (2u << 29);
 constexpr uint32_t kCpSync = 1u << 31;
 constexpr uint32_t kMaxBytes = 32767u & ~31u;   // 32736
 constexpr uint32_t kDwPerPacket = 7;
+constexpr uint32_t kMaxIbDwords = 0xFFFFFu;  // INDIRECT_BUFFER size field
+constexpr uint64_t maxFillBytes(uint32_t slotDwords) {
+    const uint32_t capacity = slotDwords < kMaxIbDwords ? slotDwords : kMaxIbDwords;
+    return static_cast<uint64_t>(capacity / kDwPerPacket) * kMaxBytes;
+}
 
-constexpr uint64_t packetsFor(uint64_t bytes) { return (bytes + kMaxBytes - 1) / kMaxBytes; }
+constexpr uint64_t packetsFor(uint64_t bytes) { return bytes / kMaxBytes + (bytes % kMaxBytes != 0); }
 constexpr uint64_t dwordsFor(uint64_t bytes) { return packetsFor(bytes) * kDwPerPacket; }
 
 // Writes the fill of [dstMc, dstMc + bytes) with `value` into ib. bytes and dstMc must be multiples of 4.

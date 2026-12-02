@@ -308,7 +308,7 @@ int PhxBringup::ptStat(char *b, size_t n) {
 }
 
 IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
-    if (!fbAper || !doorbellMap || !mmio || !fbMcBase || !gpuLock)
+    if (!fbAper || !doorbellMap || !mmio || !fbMcBase || !clearLock || !gpuLock)
         return kIOReturnNotReady;
     // in[5] = fence offset | queue index (0 compute, 1 gfx): the fence is 8-byte aligned, so bit 0 is free
     const uint64_t ringOff = in[0], ringDw = in[1], wbOff = in[2], dbByte = in[3], wptr = in[4], fenceOff = in[5] & ~1ull;
@@ -317,8 +317,19 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
         ringOff + ringDw * 4 > fbAperLen || (wbOff & 7) || wbOff + 32 > fbAperLen || (fenceOff & 7) ||
         fenceOff + 8 > fbAperLen || (dbByte & 7) || dbByte + 8 > doorbellMap->getLength())
         return kIOReturnBadArgument;
+    // Clear submissions take clearLock before gpuLock and keep it through
+    // fence observation. Do not reseed that fence while a clear is waiting.
+    IOLockLock(clearLock);
     IOLockLock(gpuLock);
     GpuQueue &q = gq[qi];
+    if (q.ready) {
+        retireLocked(q);
+        if (q.head != q.tail) {
+            IOLockUnlock(gpuLock);
+            IOLockUnlock(clearLock);
+            return kIOReturnBusy;
+        }
+    }
     bzero(&q, sizeof(q));
     q.gfx = qi == 1;
     q.ringOff = static_cast<uint32_t>(ringOff);
@@ -333,6 +344,7 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
     hdpFlush();
     q.ready = true;
     IOLockUnlock(gpuLock);
+    IOLockUnlock(clearLock);
     IOLog("PhxBringup: adopted %s queue ring=+0x%llx (%llu dw) wptr=%llu doorbell=+0x%llx\n",
           qi ? "gfx" : "compute", ringOff, ringDw, wptr, dbByte);
     return kIOReturnSuccess;

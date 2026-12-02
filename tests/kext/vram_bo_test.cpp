@@ -120,8 +120,35 @@ static void cpdma() {
     CHECK(ib[6] == kMaxBytes && ib[13] == kMaxBytes && ib[20] == kMaxBytes && ib[27] == 100);
     CHECK(ib[4] == static_cast<uint32_t>(mc) && ib[11] == static_cast<uint32_t>(mc + kMaxBytes) && ib[25] == static_cast<uint32_t>(mc + 3ull * kMaxBytes));
     CHECK(fill(ib, 64, mc, 6, 0, true) == 0 && fill(ib, 64, mc + 2, 8, 0, true) == 0 && fill(ib, 64, mc, 0, 0, true) == 0);
-    // 1 GiB in one IB: the dwords fit the 2 MiB clear-IB area (PHX_VRAM_CLEARIB_SIZE)
-    CHECK(dwordsFor(1ull << 30) * 4 <= (2ull << 20));
+    // Eight rotating slots share the 2 MiB command area. Exercise the real
+    // decoder budget and the final short chunk of a 1 GiB allocation.
+    constexpr uint32_t slotDw = (2u << 20) / 8 / sizeof(uint32_t);
+    constexpr uint64_t rawMax = maxFillBytes(slotDw);
+    constexpr uint64_t chunk = rawMax & ~(kGranule - 1);
+    CHECK(dwordsFor(rawMax) <= slotDw && dwordsFor(rawMax + 4) > slotDw);
+    CHECK(chunk > 0 && chunk <= rawMax && rawMax - chunk < kGranule);
+    CHECK(maxFillBytes(0) == 0 && maxFillBytes(kDwPerPacket - 1) == 0);
+    CHECK(maxFillBytes(kMaxIbDwords + 1) == maxFillBytes(kMaxIbDwords));
+    std::vector<uint32_t> slot(slotDw + 1, 0xabba4321);
+    for (uint64_t total : {chunk, chunk + kGranule, uint64_t{1} << 30, 9 * chunk + kGranule}) {
+        uint64_t done = 0;
+        while (done < total) {
+            const uint64_t n = total - done < chunk ? total - done : chunk;
+            const uint32_t count = fill(slot.data(), slotDw, mc + done, n, 0, true);
+            CHECK(count == dwordsFor(n) && count <= slotDw);
+            if (!count) break;
+            uint64_t emitted = 0;
+            for (uint32_t i = 0; i < count; i += kDwPerPacket) {
+                uint64_t address = slot[i + 4] | (static_cast<uint64_t>(slot[i + 5]) << 32);
+                if (address != mc + done + emitted || slot[i + 6] > n - emitted) { CHECK(false); break; }
+                emitted += slot[i + 6];
+            }
+            CHECK(emitted == n);
+            done += n;
+            CHECK((slot[count - kDwPerPacket + 1] & kCpSync) != 0);
+        }
+        CHECK(done == total && slot[slotDw] == 0xabba4321);
+    }
 }
 
 int main() {

@@ -16,7 +16,9 @@ uint64_t PhxBringup::queueFence(const GpuQueue &q) const {
             v -= 1ull << 32;
         return v;
     }
-    return static_cast<uint64_t>(f[0]) | (static_cast<uint64_t>(f[1]) << 32);
+    // GFX/MEC RELEASE_MEM writes a 64-bit sequence to an 8-byte aligned
+    // address. Read it in one x86_64 load across low-word rollovers.
+    return *reinterpret_cast<const volatile uint64_t *>(f);
 }
 
 // Everything up to the returned sequence has finished: the oldest submission still running on any queue, minus one.
