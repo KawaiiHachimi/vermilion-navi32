@@ -13,7 +13,7 @@ Dependencies may sit in `deps/`, which git ignores: `deps/MacKernelSDK` (pass it
 | `kext.sh` (`ASIC=navi32` for the RX 7800 XT / RX 7700 XT, see [NAVI32.md](NAVI32.md)) | `VermilionBoot.kext` |
 | `accel.sh` (the same `ASIC` as `kext.sh`: they must agree on the pipe index) | `VermilionAccel.kext` | `MKSDK` (https://github.com/acidanthera/MacKernelSDK), the firmware of [FIRMWARE.md](FIRMWARE.md) (`PHX_FW`, default `~/gpu/fw/navi31`) for the generated `phx_c3_image.inc` |
 | `accel.sh` | `VermilionAccel.kext` (ad-hoc signed) | `MKSDK`; optional link gate with export lists from `linkgate_exports.sh` (needs `ipsw` and the target's KernelCollections) |
-| `plugin.sh` | `NVMTLDriver` (Metal plugin, ad-hoc signed) | `VULKAN_HEADERS` (Vulkan-Headers include dir) |
+| `plugin.sh` | `NVMTLDriver` (Metal plugin, ad-hoc signed), or a complete staged bundle with `--stage-bundle` | `VULKAN_HEADERS` (Vulkan-Headers include dir) |
 | `translator.sh` | `libnvmtl_translate.dylib` (shader translator, x86_64, ad-hoc signed) | Rust 1.87+ (`cargo`) with the `x86_64-apple-darwin` target; network for the first crate fetch (or `CARGO_NET_OFFLINE=true` with a filled cache); `TRANSLATOR_TEST=1` runs the wrapper tests ([`../src/translator/README.md`](../src/translator/README.md)) |
 | `radv.sh apply` / `radv.sh` | `libvulkan_radeon.dylib` (`RADV_PLATFORMS=macos`: the app-facing build with the Metal window surface, patch 0020, in its own build dir) | `MESA_DIR` = Mesa checkout at f5cb8ee0; meson, ninja, glslangValidator, python3 with mako, pyyaml, markupsafe, packaging |
 | `ffmpeg.sh` | `libavcodec_phx.61.dylib`, `libavutil_phx.59.dylib` into `FFMPEG_PREFIX` (default `deps/ffmpeg-lib/prefix`) | network for the first clone (FFmpeg n7.1), `VULKAN_HEADERS` |
@@ -24,6 +24,17 @@ Dependencies may sit in `deps/`, which git ignores: `deps/MacKernelSDK` (pass it
 
 Plugins, dylibs and kexts must be ad-hoc signed (`codesign -fs -`): WindowServer falls back to the firmware
 framebuffer with an unsigned plugin. The scripts do it.
+
+## Stage a release Metal plugin
+
+Supply an existing Vermilion-compatible bundle and a new output name. The template can be a copy of a working bundle or the board repository's `PostInstall/GPUBundles/NVMTLDriver.bundle`.
+
+```sh
+VULKAN_HEADERS=/path/to/Vulkan-Headers/include \
+  sh scripts/build/plugin.sh --stage-bundle /path/to/template/NVMTLDriver.bundle build/staged/NVMTLDriver.bundle
+```
+
+The no-argument build writes the standalone executable to `VERMILION_OUT` for driver development. Staging builds the x86_64 executable with `NVMTL_RELEASE=1`, copies the template's plist, libraries and resources, and verifies the ad-hoc signature of the resulting bundle. Choose a new output path for each build you want to keep. The template supplies the translator and any bundled decoders. The board's PostInstall template requires the AIR reader described in [the Navi 32 install guide](NAVI32-INSTALL.md#5-the-air-reader-windowserver-needs-it). RADV lives alongside the bundle.
 
 ## Tests (no hardware)
 

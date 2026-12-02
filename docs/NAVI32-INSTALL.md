@@ -67,6 +67,8 @@ sudo mkdir -p /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS
 sudo cp build/NVMTLDriver build/libnvmtl_translate.dylib /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/
 ```
 
+To update just the Metal plugin in an existing bundle, use the [release staging command](BUILD.md#stage-a-release-metal-plugin). It seals a separate bundle with your existing translator and resources. Keep the known-good bundle available when selecting a staged build for deployment.
+
 The bundle needs an `Info.plist` (`CFBundlePackageType BNDL`, executable `NVMTLDriver`, `NSPrincipalClass
 NVMTLDevice`); a minimal hand-written one works. The AIR reader goes in `air-runtime/` **self-contained and
 ad-hoc signed** (see step 5).

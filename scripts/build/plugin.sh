@@ -4,10 +4,27 @@
 # ad-hoc signed (WindowServer refuses an unsigned plugin and falls back to the firmware framebuffer).
 # Deployment target 26.0 (macOS Tahoe 26.7.1); an API newer than 26 used without @available is a build error.
 # PLUGIN_DEFS: extra -D flags, e.g. PLUGIN_DEFS=-DNVMTL_DIAG for the measurement build.
+usage() {
+    echo "usage: $0 [--stage-bundle TEMPLATE.bundle NEW-OUTPUT.bundle]"
+}
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        --stage-bundle)
+            [ "$#" -eq 3 ] || { usage >&2; exit 2; }
+            exec python3 "$(dirname "$0")/stage_plugin.py" "$2" "$3" ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+fi
 . "$(dirname "$0")/lib.sh"
 VKH=${VULKAN_HEADERS:-$ROOT/deps/Vulkan-Headers/include}
+[ -f "$VKH/vulkan/vulkan_core.h" ] || { echo "plugin.sh: set VULKAN_HEADERS to the include directory containing vulkan/vulkan_core.h" >&2; exit 1; }
+VKH=$(cd "$VKH" && pwd -P)
+OUT=$(cd "$OUT" && pwd -P)
 S="$ROOT/src/metal-plugin"
-(cd "$S" && xcrun clang -arch x86_64 -mmacosx-version-min=26.0 -Werror=unguarded-availability-new -bundle -fobjc-arc -O2 $PFX \
+(cd "$S" && xcrun clang -arch x86_64 -mmacosx-version-min=26.0 -Werror=unguarded-availability-new -bundle -fobjc-arc -O2 \
+  "-ffile-prefix-map=$ROOT=/vermilion" "-fdebug-prefix-map=$ROOT=/vermilion" \
+  "-ffile-prefix-map=$HOME=/build" "-fdebug-prefix-map=$HOME=/build" \
   -Wno-protocol -Wno-incomplete-implementation ${PLUGIN_DEFS:-} -I "$VKH" -o "$OUT/NVMTLDriver" NVMTLDevice.m \
   -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation)
 sign "$OUT/NVMTLDriver"; homecheck "$OUT/NVMTLDriver"
