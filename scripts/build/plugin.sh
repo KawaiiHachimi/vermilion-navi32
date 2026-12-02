@@ -5,13 +5,16 @@
 # Deployment target 26.0 (macOS Tahoe 26.7.1); an API newer than 26 used without @available is a build error.
 # PLUGIN_DEFS: extra -D flags, e.g. PLUGIN_DEFS=-DNVMTL_DIAG for the measurement build.
 usage() {
-    echo "usage: $0 [--stage-bundle TEMPLATE.bundle NEW-OUTPUT.bundle]"
+    echo "usage: $0 [--stage-bundle TEMPLATE.bundle NEW-OUTPUT.bundle | --install-bundle SOURCE.bundle [--target INSTALLED.bundle]]"
 }
 if [ "$#" -gt 0 ]; then
     case "$1" in
         --stage-bundle)
             [ "$#" -eq 3 ] || { usage >&2; exit 2; }
             exec python3 "$(dirname "$0")/stage_plugin.py" "$2" "$3" ;;
+        --install-bundle)
+            shift
+            exec /usr/bin/python3 -E -s -B "$(dirname "$0")/install_plugin.py" "$@" ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac

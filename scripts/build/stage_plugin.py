@@ -37,12 +37,11 @@ def verify_template(bundle):
             raise ValueError(f"template code lacks an x86_64 Mach-O slice: {path}")
 
 
-def publish(staged, destination):
-    # macOS renamex_np(RENAME_EXCL) publishes the complete bundle only if the name is free.
-    # Unlike a check followed by rename(), this also protects a concurrently created empty directory.
+def rename_bundle(staged, destination, flags):
+    """Perform an exclusive rename or an atomic directory exchange on macOS."""
     rename = ctypes.CDLL(None, use_errno=True).renamex_np
     rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
-    if rename(os.fsencode(staged), os.fsencode(destination), 0x00000004) != 0:
+    if rename(os.fsencode(staged), os.fsencode(destination), flags) != 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), str(destination))
 
@@ -81,7 +80,7 @@ def stage(template, destination):
         subprocess.run(["lipo", binary, "-verify_arch", "x86_64"], check=True)
         subprocess.run(["codesign", "--force", "--sign", "-", staged], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", staged], check=True)
-        publish(staged, destination)
+        rename_bundle(staged, destination, 0x00000004)  # RENAME_EXCL
     print(f"Staged x86_64 release bundle at {destination}")
 
 

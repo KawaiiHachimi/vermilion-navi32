@@ -67,11 +67,23 @@ sudo mkdir -p /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS
 sudo cp build/NVMTLDriver build/libnvmtl_translate.dylib /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/
 ```
 
-To update just the Metal plugin in an existing bundle, use the [release staging command](BUILD.md#stage-a-release-metal-plugin). It seals a separate bundle with your existing translator and resources. Keep the known-good bundle available when selecting a staged build for deployment.
+To update just the Metal plugin in an existing bundle, use the [release staging command](BUILD.md#stage-a-release-metal-plugin). It seals a separate bundle with your existing translator and resources.
 
 The bundle needs an `Info.plist` (`CFBundlePackageType BNDL`, executable `NVMTLDriver`, `NSPrincipalClass
 NVMTLDevice`); a minimal hand-written one works. The AIR reader goes in `air-runtime/` **self-contained and
 ad-hoc signed** (see step 5).
+
+### Upgrade or roll back a provisioned bundle
+
+Stage from a complete copy of the installed bundle so the AIR reader, translator and enabled decoders travel together. Run the following command on the target Mac.
+
+```sh
+sudo sh scripts/build/plugin.sh --install-bundle /path/to/staged/NVMTLDriver.bundle
+```
+
+The installer verifies the bundle signature, x86_64 slices and runtime components, then exchanges the two directories atomically. It prints the path to the original bundle. To roll back, pass that path to the same command. Repeating an installation of the same signed build reuses the current installation. The default destination is `/Library/GPUBundles/NVMTLDriver.bundle`. Use `--target /path/to/NVMTLDriver.bundle` for a separately provisioned installation.
+
+Relaunch an application to load the replacement. A deployment that uses VermilionTrust needs the new code hashes authorized through its existing EFI procedure before protected processes can load the new code. See [the trust installation procedure](INSTALL.md).
 
 ## 5. The AIR reader (WindowServer needs it)
 
