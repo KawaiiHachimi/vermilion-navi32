@@ -40,6 +40,10 @@ class PluginInstallTest(unittest.TestCase):
             run("codesign", "--force", "-s", "-", target)
             candidate.parent.mkdir()
             run("ditto", target, candidate)
+            added = candidate / "Contents/MacOS/new-runtime.dylib"
+            subprocess.run(["clang", "-arch", "x86_64", "-dynamiclib", "-x", "c", "-", "-o", added],
+                           input=b"int another_runtime(void) { return 2; }", check=True)
+            run("codesign", "--force", "-s", "-", added)
             (candidate / resource).write_bytes(b"new")
             run("codesign", "--force", "-s", "-", candidate)
 
@@ -61,7 +65,19 @@ class PluginInstallTest(unittest.TestCase):
             self.assertEqual(snapshot(target), new)
             [backup] = backups()
             self.assertEqual(snapshot(backup), old)
-            self.assertEqual(install(backup).returncode, 0)
+            restaged = root / "restaged" / target.name
+            restaged.parent.mkdir()
+            run("ditto", backup, restaged)
+            self.assertNotEqual(install(restaged).returncode, 0)
+            self.assertEqual(snapshot(target), new)
+            receipt = backup.parent / "previous-cdhash"
+            original_receipt = receipt.read_bytes()
+            receipt.write_bytes(b"0" * 40 + b"\n")
+            self.assertNotEqual(install(backup).returncode, 0)
+            self.assertEqual(snapshot(target), new)
+            receipt.write_bytes(original_receipt)
+            restored = install(backup)
+            self.assertEqual(restored.returncode, 0, restored.stderr)
             self.assertEqual(snapshot(target), old)
             self.assertEqual(snapshot(backup), old)
             self.assertEqual(len(backups()), 2)

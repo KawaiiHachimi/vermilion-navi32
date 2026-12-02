@@ -45,6 +45,23 @@ def verify(bundle):
     return cdhash, {p.relative_to(macos) for p in macos.rglob("*.dylib")}
 
 
+def is_saved_backup(source, target, cdhash):
+    directory = source.parent
+    if (source.name != target.name or directory.parent != target.parent or
+            not directory.name.startswith(".nvmtl-backup-")):
+        return False
+    st = directory.stat()
+    if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        return False
+    receipt = directory / "previous-cdhash"
+    try:
+        st = receipt.lstat()
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o022
+            and st.st_size == len(cdhash) + 1 and receipt.read_bytes() == cdhash.encode() + b"\n")
+
+
 def install(source, target):
     source = source.resolve(strict=True)
     if not source.is_dir() or not (source / "Contents/Info.plist").is_file():
@@ -79,7 +96,7 @@ def install(source, target):
             subprocess.run(["ditto", "--noacl", source, backup], check=True)
             new_hash, new_libraries = verify(backup)
             missing = old_libraries - new_libraries
-            if missing:
+            if missing and not is_saved_backup(source, target, new_hash):
                 raise ValueError("candidate is missing installed libraries: " + ", ".join(map(str, sorted(missing))))
             if new_hash == old_hash:
                 shutil.rmtree(directory)
@@ -93,6 +110,9 @@ def install(source, target):
                 if not stat.S_ISLNK(st.st_mode):
                     path.chmod(0o755 if stat.S_ISDIR(st.st_mode) or st.st_mode & 0o111 else 0o644)
             subprocess.run(["codesign", "--verify", "--deep", "--strict", backup], check=True)
+            # A rollback may remove libraries introduced by this upgrade. Bind that exception
+            # to the exact signed bundle that will occupy our private backup directory.
+            (directory / "previous-cdhash").write_text(old_hash + "\n", encoding="ascii")
         except BaseException:
             shutil.rmtree(directory)
             raise

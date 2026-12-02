@@ -81,7 +81,7 @@ Stage from a complete copy of the installed bundle so the AIR reader, translator
 sudo sh scripts/build/plugin.sh --install-bundle /path/to/staged/NVMTLDriver.bundle
 ```
 
-The installer verifies the bundle signature, x86_64 slices and runtime components, then exchanges the two directories atomically. It prints the path to the original bundle. To roll back, pass that path to the same command. Repeating an installation of the same signed build reuses the current installation. The default destination is `/Library/GPUBundles/NVMTLDriver.bundle`. Use `--target /path/to/NVMTLDriver.bundle` for a separately provisioned installation.
+The installer verifies the bundle signature, x86_64 slices and runtime components, then exchanges the two directories atomically. It prints the path to the original bundle. To roll back, pass the printed path to the same command. Keep the saved bundle in its backup directory with its signature receipt. This allows a rollback to restore the original set of libraries. Repeating an installation of the same signed build reuses the current installation. The default destination is `/Library/GPUBundles/NVMTLDriver.bundle`. Use `--target /path/to/NVMTLDriver.bundle` for a separately provisioned installation.
 
 Relaunch an application to load the replacement. A deployment that uses VermilionTrust needs the new code hashes authorized through its existing EFI procedure before protected processes can load the new code. See [the trust installation procedure](INSTALL.md).
 
