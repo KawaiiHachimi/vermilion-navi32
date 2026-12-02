@@ -586,6 +586,10 @@ static int nvmtl_skip_empty_on(void) {
     _executionDone = YES;
     [_completionCondition unlock];
     @synchronized ([NVMTLCommandBuffer class]) { [_parts removeAllObjects]; }
+    // Membership is sealed once committed. Releasing these outside the submission
+    // lock also keeps the last release of a texture or buffer off that lock.
+    _residencySnapshots = nil;
+    _residencySets = nil;
     // A finished command buffer lets go of everything only its GPU work needed: the setBytes ring and the scratch
     // buffers it filled, and any resources still listed on it. Apple's command buffers do the same. An app's
     // autorelease pool can keep thousands of finished command buffers alive during a long loop (Geekbench 7 does),
@@ -836,6 +840,19 @@ static void nvmtl_gsub_ahead_pass1(void) {
     @synchronized ([NVMTLCommandBuffer class]) {
         if (_committed) return;
         [self nvmtlReserveQueue];
+        // Queue membership is captured at commit. Keep the current allocation snapshot
+        // even when the app edits the set while this command is pending on the GPU.
+        if (_queue->_residencySets.count) {
+            if (!_residencySets) _residencySets = [NSMutableSet new];
+            [_residencySets unionSet:_queue->_residencySets];
+        }
+        if (_residencySets.count) {
+            _residencySnapshots = [NSMutableArray arrayWithCapacity:_residencySets.count];
+            for (NVMTLResidencySet *set in _residencySets) {
+                NSSet *snapshot = [set nvmtlCommittedAllocations];
+                if (snapshot) [_residencySnapshots addObject:snapshot];
+            }
+        }
         _committed = YES; _commitMarking = YES;
         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];

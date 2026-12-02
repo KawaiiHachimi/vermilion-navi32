@@ -5426,8 +5426,14 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     }
     return self;
 }
-- (void)useResidencySet:(id<MTLResidencySet>)r {}
-- (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {}
+- (void)useResidencySet:(id<MTLResidencySet>)set { [self useResidencySets:&set count:1]; }
+- (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])sets count:(NSUInteger)count {
+    @synchronized ([NVMTLCommandBuffer class]) {
+        if (_committed) return;
+        if (!_residencySets) _residencySets = [NSMutableSet new];
+        for (NSUInteger i = 0; i < count; i++) [_residencySets addObject:sets[i]];
+    }
+}
 - (NSMutableDictionary *)userDictionary {
     @synchronized ([NVMTLCommandBuffer class]) { if (!_userDictionary) _userDictionary = [NSMutableDictionary new]; return _userDictionary; }
 }
@@ -5684,10 +5690,19 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     nvlog("queue: background GPU priority hint %lu unavailable; retaining fixed backend priority", (unsigned long)priority);
     return NO;
 }
-- (void)addResidencySet:(id<MTLResidencySet>)r {}
-- (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {}
-- (void)removeResidencySet:(id<MTLResidencySet>)r {}
-- (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {}
+- (void)addResidencySet:(id<MTLResidencySet>)set { [self addResidencySets:&set count:1]; }
+- (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])sets count:(NSUInteger)count {
+    @synchronized ([NVMTLCommandBuffer class]) {
+        if (!_residencySets) _residencySets = [NSMutableSet new];
+        for (NSUInteger i = 0; i < count; i++) [_residencySets addObject:sets[i]];
+    }
+}
+- (void)removeResidencySet:(id<MTLResidencySet>)set { [self removeResidencySets:&set count:1]; }
+- (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])sets count:(NSUInteger)count {
+    @synchronized ([NVMTLCommandBuffer class]) {
+        for (NSUInteger i = 0; i < count; i++) [_residencySets removeObject:sets[i]];
+    }
+}
 - (void)dealloc { nvmtl_vk_queue_destroy(&_q); }
 - (id<MTLCommandBuffer>)commandBuffer {
     dispatch_semaphore_t cap = nil;
@@ -5725,22 +5740,38 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (NSUInteger)maxCommandBufferCount { return nvmtl_async_commit_on() && _capacityCount ? _capacityCount : 64; }
 @end
 
-#pragma mark - residency + events (2026-09-21, honest no-op objects)
+#pragma mark - residency + events
 @implementation NVMTLResidencySet
 - (id<MTLDevice>)device { return _dev; }
 - (NSString *)label { return _label; }
-- (uint64_t)allocatedSize { uint64_t s = 0; for (id<MTLAllocation> a in _allocs) s += [a allocatedSize]; return s; }
+- (NSSet *)nvmtlCommittedAllocations { @synchronized (self) { return _committedAllocs; } }
+- (uint64_t)allocatedSize {
+    uint64_t size = 0;
+    for (id<MTLAllocation> allocation in [self nvmtlCommittedAllocations]) size += allocation.allocatedSize;
+    return size;
+}
 - (void)requestResidency {}
 - (void)endResidency {}
-- (void)addAllocation:(id<MTLAllocation>)a { if (a) [_allocs addObject:a]; }
-- (void)addAllocations:(const id<MTLAllocation> __unsafe_unretained [])a count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) if (a[i]) [_allocs addObject:a[i]]; }
-- (void)removeAllocation:(id<MTLAllocation>)a { if (a) [_allocs removeObject:a]; }
-- (void)removeAllocations:(const id<MTLAllocation> __unsafe_unretained [])a count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) if (a[i]) [_allocs removeObject:a[i]]; }
-- (void)removeAllAllocations { [_allocs removeAllObjects]; }
-- (BOOL)containsAllocation:(id<MTLAllocation>)a { return a && [_allocs containsObject:a]; }
-- (NSArray<id<MTLAllocation>> *)allAllocations { return [_allocs copy]; }
-- (NSUInteger)allocationCount { return _allocs.count; }
-- (void)commit {}
+- (void)addAllocation:(id<MTLAllocation>)allocation { [self addAllocations:&allocation count:1]; }
+- (void)addAllocations:(const id<MTLAllocation> __unsafe_unretained [])allocations count:(NSUInteger)count {
+    @synchronized (self) { for (NSUInteger i = 0; i < count; i++) [_allocs addObject:allocations[i]]; }
+}
+- (void)removeAllocation:(id<MTLAllocation>)allocation { [self removeAllocations:&allocation count:1]; }
+- (void)removeAllocations:(const id<MTLAllocation> __unsafe_unretained [])allocations count:(NSUInteger)count {
+    @synchronized (self) { for (NSUInteger i = 0; i < count; i++) [_allocs removeObject:allocations[i]]; }
+}
+- (void)removeAllAllocations { @synchronized (self) { [_allocs removeAllObjects]; } }
+- (BOOL)containsAllocation:(id<MTLAllocation>)allocation { @synchronized (self) { return [_allocs containsObject:allocation]; } }
+- (NSArray<id<MTLAllocation>> *)allAllocations { @synchronized (self) { return _allocs.allObjects; } }
+- (NSUInteger)allocationCount {
+    @synchronized (self) {
+        // Committed allocations remain counted until the removal is committed.
+        NSUInteger count = _committedAllocs.count;
+        for (id allocation in _allocs) if (![_committedAllocs containsObject:allocation]) count++;
+        return count;
+    }
+}
+- (void)commit { @synchronized (self) { _committedAllocs = [_allocs copy]; } }
 @end
 @implementation NVMTLEvent
 - (instancetype)init { if ((self = [super init])) _condition = [NSCondition new]; return self; }

@@ -119,6 +119,7 @@ extern id gNVMTLMainDevice;
   NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask; } @end
 @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
   @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount;
+  NSMutableSet<id<MTLResidencySet>> *_residencySets;
 } @end
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
   NSError *_cbError;
@@ -145,6 +146,8 @@ extern id gNVMTLMainDevice;
   BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
   NSMutableArray *_signals;
   NSMutableArray *_waits;
+  NSMutableSet<id<MTLResidencySet>> *_residencySets;
+  NSMutableArray<NSSet *> *_residencySnapshots;
 }
 - (void)nvmtlReserveQueue;
 - (void)nvmtlReleaseReservation;
@@ -161,7 +164,9 @@ extern id gNVMTLMainDevice;
   int _stencil; uint32_t _sf[6], _sb[6]; } @end
 @interface NVMTLSamplerState : NSObject <MTLSamplerState> { @public nvk_sampler _s; NSDictionary *_pixelState; uint64_t _resid; } @end
 @interface NVMTLFence : NSObject <MTLFence> { @public id<MTLDevice> _dev; NSString *_label; } @end
-@interface NVMTLResidencySet : NSObject <MTLResidencySet> { @public id<MTLDevice> _dev; NSString *_label; NSMutableArray *_allocs; } @end
+@interface NVMTLResidencySet : NSObject <MTLResidencySet> { @public id<MTLDevice> _dev; NSString *_label; NSMutableSet *_allocs; NSSet *_committedAllocs; }
+- (NSSet *)nvmtlCommittedAllocations;
+@end
 @interface NVMTLEvent : NSObject <MTLEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; } @end
 @interface NVMTLSharedEvent : NSObject <MTLSharedEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; NSMutableArray *_notifications; } @end
 @interface NVMTLHeap : NSObject <MTLHeap> {
