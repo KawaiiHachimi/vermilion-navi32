@@ -1,62 +1,94 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# compile-commands.sh: writes compile_commands.json at the repo root (git-ignored) for clangd and Serena, by running
-# the kext build scripts with a clang/clang++ shim on PATH that records every compile and then runs the real
-# compiler. Needs what the builds need (MKSDK, LILU; docs/BUILD.md). The build output itself is discarded.
-#
-#   MKSDK=... LILU=... sh scripts/dev/compile-commands.sh
+# Record the real kernel compiler invocations for clangd. Generated index-only headers
+# live under build/clangd. Compilation and linking use a disposable output directory.
+#   MKSDK=... LILU=/path/to/Lilu.kext ASIC=navi32 sh scripts/dev/compile-commands.sh
 set -eu
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+: "${MKSDK:?set MKSDK to a MacKernelSDK checkout (docs/BUILD.md)}"
+ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 mkdir "$T/bin"
-for cc in clang clang++; do
-  real=$(command -v "$cc")
-  cat > "$T/bin/$cc" <<EOF
+INDEX_LOG="$T/commands.jsonl"
+INDEX_CC=$(command -v clang)
+INDEX_CXX=$(command -v clang++)
+INDEX_HEADERS="$ROOT/build/clangd"
+INDEX_KERNEL_OUT="$T/kernel"
+export INDEX_LOG INDEX_CC INDEX_CXX INDEX_HEADERS INDEX_KERNEL_OUT
+cat > "$T/bin/clang" <<'SHIM'
 #!/bin/sh
-python3 -I -c 'import json, os, sys; print(json.dumps({"directory": os.getcwd(), "arguments": ["$real"] + sys.argv[1:]}))' "\$@" >> "$T/log.jsonl"
-exec "$real" "\$@"
-EOF
-  chmod +x "$T/bin/$cc"
-done
-: "${MKSDK:?set MKSDK to a MacKernelSDK checkout (docs/BUILD.md)}"
-# VermilionBoot includes a header generated from linux-firmware (git-ignored; tools/firmware/c3_image.py)
-FWD=${PHX_FW:-$HOME/gpu/fw/navi31}
-[ -f "$ROOT/src/vermilion-boot/phx_c3_image.inc" ] || [ ! -f "$FWD/dcn_3_2_0_dmcub.bin" ] ||
-  (cd "$ROOT" && python3 tools/firmware/c3_image.py --fw "$FWD/dcn_3_2_0_dmcub.bin" >/dev/null)
+set -eu
+case "${0##*/}" in clang++) cc=$INDEX_CXX ;; *) cc=$INDEX_CC ;; esac
+"$cc" "$@"
+python3 -I - "$cc" "$@" <<'PY'
+import json, os, shutil, sys, tempfile
+from pathlib import Path
+
+args = sys.argv[1:]
+if "-c" in args:
+    for i, arg in enumerate(args[:-1]):
+        if arg == "-o":
+            args[i + 1] = os.devnull
+        # kexts.py generated the firmware header inside its disposable workspace.
+        # Keep that exact input discoverable when clangd runs after the build.
+        if (arg == "-I" and Path(args[i + 1]).parent == Path(os.environ["INDEX_KERNEL_OUT"]).resolve()
+                and Path(args[i + 1], "phx_c3_image.inc").is_file()):
+            header = Path(args[i + 1], "phx_c3_image.inc")
+            dest = Path(os.environ["INDEX_HEADERS"], "boot")
+            dest.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=dest, delete=False) as f:
+                tmp = Path(f.name)
+            try:
+                shutil.copyfile(header, tmp)
+                tmp.replace(dest / header.name)
+            finally:
+                tmp.unlink(missing_ok=True)
+            args[i + 1] = str(dest)
+    src = args[args.index("-c") + 1]
+    record = {"directory": os.getcwd(), "file": os.path.abspath(src), "arguments": args}
+    with open(os.environ["INDEX_LOG"], "a") as log:
+        print(json.dumps(record), file=log)
+PY
+SHIM
+chmod +x "$T/bin/clang"
+ln "$T/bin/clang" "$T/bin/clang++"
 export PATH="$T/bin:$PATH"
-# VermilionTrust includes its generated cdhash list (gen_list.sh, git-ignored): index it with a stub when it's missing
-STUB="$ROOT/src/vermilion-trust/phxtrust_list.inc"
-if [ ! -f "$STUB" ]; then
-  printf '%s\n' '// compile-commands.sh stub, removed after indexing' 'static const uint8_t kPhxTrustList[][20] = {{0}};' \
-    'static const char *const kPhxTrustNames[] = {"stub"};' 'static constexpr size_t kPhxTrustCount = 0;' > "$STUB"
-  trap 'rm -rf "$T" "$STUB"' EXIT
+if ! VERMILION_OUT="$INDEX_KERNEL_OUT" python3 "$ROOT/scripts/build/kexts.py" >"$T/kernel.log" 2>&1; then
+    echo "compile-commands: kernel build incomplete" >&2
+    tail -3 "$T/kernel.log" >&2
 fi
-for d in vermilion-boot vermilion-accel vermilion-trust; do
-  s="$ROOT/src/$d/build.sh"
-  [ -f "$s" ] || continue
-  if ! (cd "$ROOT/src/$d" && sh ./build.sh "$MKSDK" ${LILU:+"$LILU"}) > "$T/$d.log" 2>&1; then
-    echo "compile-commands: $d did not build; its files are missing from the database:" >&2
-    tail -3 "$T/$d.log" >&2
-  fi
-  rm -rf "$ROOT/src/$d/build"
-done
-python3 -I - "$T/log.jsonl" "$ROOT/compile_commands.json" <<'EOF'
-import json, os, sys
-out, seen = [], set()
-for line in open(sys.argv[1]) if os.path.exists(sys.argv[1]) else []:
-    e = json.loads(line)
-    args = e["arguments"]
-    if "-c" not in args:
-        continue                       # link steps
-    src = next((a for a in args if a.endswith((".c", ".cc", ".cpp", ".mm", ".m"))), None)
-    if not src:
-        continue
-    path = os.path.normpath(os.path.join(e["directory"], src))
-    if path in seen:
-        continue
-    seen.add(path)
-    out.append({"directory": e["directory"], "file": path, "arguments": args})
-json.dump(out, open(sys.argv[2], "w"), indent=1)
-print(f"compile_commands.json: {len(out)} files")
-EOF
+if [ -n "${LILU:-}" ]; then
+    # Trust's real generated list takes precedence. A fallback for clangd stays
+    # outside the source directory, so a driver build never picks it up.
+    trust_headers="$INDEX_HEADERS/trust"
+    if [ ! -f "$ROOT/src/vermilion-trust/phxtrust_list.inc" ]; then
+        mkdir -p "$trust_headers"
+        stub=$(mktemp "$trust_headers/.stub.XXXXXX")
+        printf '%s\n' '// Index-only empty trust list' 'static const uint8_t kPhxTrustList[][20] = {{0}};' \
+            'static const char *const kPhxTrustNames[] = {"stub"};' 'static constexpr size_t kPhxTrustCount = 0;' > "$stub"
+        mv -f "$stub" "$trust_headers/phxtrust_list.inc"
+    fi
+    if ! TRUST_BUILD_DIR="$T/trust" TRUST_INCLUDE_DIR="$trust_headers" \
+        sh "$ROOT/src/vermilion-trust/build.sh" "$MKSDK" "$LILU" >"$T/trust.log" 2>&1; then
+        echo "compile-commands: trust build incomplete" >&2
+        tail -3 "$T/trust.log" >&2
+    fi
+else
+    echo "compile-commands: set LILU to include VermilionTrust" >&2
+fi
+python3 -I - "$INDEX_LOG" "$ROOT/compile_commands.json" <<'PY'
+import json, os, sys, tempfile
+from pathlib import Path
+log, dest = map(Path, sys.argv[1:])
+if not log.is_file():
+    sys.exit("compile-commands: no compiler invocations recorded")
+records = {}
+for line in log.read_text().splitlines():
+    row = json.loads(line)
+    records[row["file"]] = row
+with tempfile.NamedTemporaryFile(mode="w", dir=dest.parent, delete=False) as f:
+    json.dump(list(records.values()), f, indent=1)
+    f.write("\n")
+os.replace(f.name, dest)
+print(f"{dest.name}: {len(records)} files")
+PY
