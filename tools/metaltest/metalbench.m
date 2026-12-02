@@ -14,6 +14,9 @@
 //       one draw per command buffer, each waited for: the cost of a submit and a fence wait through the plugin, RADV
 //       and the kext. iterations 0 = a flat 16x16 draw (CPU bound); more runs the Mandelbrot loop, so the wait has
 //       a GPU job of a chosen length to wait for (the fence-wait path past its spin)
+//   metalbench drawbatch
+//       split the same 256 cells among 1, 16, 64 or 256 resource-free draws; measure CPU encoding and completion
+//       separately. A separate, untimed command buffer reads back every frame for byte-for-byte verification.
 //   metalbench bandwidth [seconds=10] [MiB=256]
 //       copy one private buffer into another, 16 bytes per thread (the same kernel as tools/vkbench's): GB/s read +
 //       written by GPU time, which says where the buffers live (VRAM ~960 GB/s on Navi 31; system memory over
@@ -21,7 +24,7 @@
 //
 // render, compute and bandwidth keep at most 3 command buffers in flight. Output: frames, frames/s, the wall time per
 // frame (average, median, 99th percentile, longest) and, where the driver reports them, the GPU time per frame.
-// Exit codes: 0 ok, 1 no Metal device, 2 shader compile failed, 3 pipeline failed, 4 GPU error.
+// Exit codes: 0 ok, 1 no Metal device, 2 shader compile failed, 3 pipeline failed, 4 GPU error, 5 pixel mismatch.
 // Build: scripts/build/metalbench.sh.
 // Prefix any mode with --plugin <bundle executable> to select a process-local driver.
 #import "../../tests/plugin/test_metal_device.h"
@@ -71,13 +74,128 @@ static double now_s(void) {
   return (double)mach_absolute_time() * tb.numer / tb.denom / 1e9;
 }
 static int cmpd(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
-static void report(const char *what, double *v, long n) {
+static void report(const char *what, double *v, long n, BOOL microseconds) {
   if (n <= 0) { printf("%s: no samples\n", what); return; }
   double sum = 0;
   for (long i = 0; i < n; i++) sum += v[i];
   qsort(v, n, sizeof(double), cmpd);
-  printf("%s ms: avg %.3f median %.3f p99 %.3f max %.3f (n %ld)\n", what, sum / n * 1e3, v[n / 2] * 1e3,
-         v[(long)(n * 0.99)] * 1e3, v[n - 1] * 1e3, n);
+  double scale = microseconds ? 1e6 : 1e3;
+  printf("%s %s: avg %.3f median %.3f p99 %.3f max %.3f (n %ld)\n", what, microseconds ? "us" : "ms",
+         sum / n * scale, v[n / 2] * scale, v[(long)(n * 0.99)] * scale, v[n - 1] * scale, n);
+}
+
+// Each cell covers exactly one pixel. Six vertices per cell, produced solely from vertex_id.
+static NSString *const kBatchSrc =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct Out { float4 pos [[position]]; float4 color [[flat]]; };\n"
+     "vertex Out batch_vs(uint id [[vertex_id]]) {\n"
+     "  uint corner = id % 6, cell = (id / 6) % 256, frame = id / 1536;\n"
+     "  uint x = cell & 15, y = cell >> 4;\n"
+     "  float2 p = float2(x + uint(corner == 1 || corner == 2 || corner == 4),\n"
+     "                    y + uint(corner == 2 || corner == 4 || corner == 5));\n"
+     "  Out o; o.pos = float4(p * float2(0.125, -0.125) + float2(-1, 1), 0, 1);\n"
+     "  o.color = float4(x * 17, y * 17, (cell ^ frame) & 255, 255) / 255.0;\n"
+     "  return o; }\n"
+     "fragment float4 batch_fs(Out in [[stage_in]]) { return in.color; }\n";
+
+static int drawBatch(id<MTLDevice> device)
+{
+    enum { side = 16, vertices = side * side * 6, pitch = 256, warmup = 8, samples = 65 };
+    const unsigned counts[] = {1, 16, 64, 256};
+    double draws[4][samples], encoding[4][samples], completion[4][samples], total[4][samples];
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithSource:kBatchSrc options:nil error:&error];
+    if (!library) { fprintf(stderr, "batch shader: %s\n", error.description.UTF8String); return 2; }
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [library newFunctionWithName:@"batch_vs"];
+    pd.fragmentFunction = [library newFunctionWithName:@"batch_fs"];
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+    if (!pipeline) { fprintf(stderr, "batch pipeline: %s\n", error.description.UTF8String); return 3; }
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pd.colorAttachments[0].pixelFormat
+            width:side height:side mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> image = [device newTextureWithDescriptor:td];
+    id<MTLBuffer> readback = [device newBufferWithLength:pitch * side options:MTLResourceStorageModeShared];
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    if (!image || !readback.contents || !queue) { fprintf(stderr, "batch resource creation failed\n"); return 3; }
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = image;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 1, 0);
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    printf("device: %s; drawbatch, %u vertices and %u pixels per frame; %u warmup + %u measured per count\n",
+           device.name.UTF8String, vertices, side * side, warmup, samples);
+    unsigned serial = 0;
+    for (unsigned round = 0; round < warmup + samples; ++round) {
+        for (unsigned step = 0; step < 4; ++step) @autoreleasepool {
+            unsigned k = (round + step) % 4, count = counts[k], perDraw = vertices / count;
+            unsigned frame = serial++ % 256;
+            double start = now_s();
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+            if (!enc) { fprintf(stderr, "batch render encoder creation failed\n"); return 4; }
+            [enc setRenderPipelineState:pipeline];
+            double beginDraw = now_s();
+            for (unsigned i = 0; i < count; ++i)
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:frame * vertices + i * perDraw vertexCount:perDraw];
+            double endDraw = now_s();
+            [enc endEncoding];
+            double encoded = now_s();
+            [cb commit];
+            [cb waitUntilCompleted];
+            double done = now_s();
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr, "batch draw failed: %s\n", cb.error.description.UTF8String); return 4;
+            }
+
+            // Validate every pixel after measuring. This copy has its own command buffer and fence.
+            memset(readback.contents, 0xcd, pitch * side);
+            id<MTLCommandBuffer> copy = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [copy blitCommandEncoder];
+            if (!blit) { fprintf(stderr, "batch readback encoder creation failed\n"); return 4; }
+            [blit copyFromTexture:image sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                    sourceSize:MTLSizeMake(side, side, 1) toBuffer:readback destinationOffset:0
+                    destinationBytesPerRow:pitch destinationBytesPerImage:pitch * side];
+            [blit endEncoding];
+            [copy commit];
+            [copy waitUntilCompleted];
+            if (copy.status != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr, "batch readback failed: %s\n", copy.error.description.UTF8String); return 4;
+            }
+            const uint8_t *pixels = readback.contents;
+            for (unsigned y = 0; y < side; ++y) for (unsigned x = 0; x < side; ++x) {
+                const uint8_t expected[] = {17 * x, 17 * y, (y * side + x) ^ frame, 255};
+                const uint8_t *pixel = pixels + y * pitch + 4 * x;
+                if (memcmp(pixel, expected, 4)) {
+                    fprintf(stderr, "drawbatch round %u count %u at (%u,%u): expected %u,%u,%u,%u; got %u,%u,%u,%u\n",
+                            round, count, x, y, expected[0], expected[1], expected[2], expected[3],
+                            pixel[0], pixel[1], pixel[2], pixel[3]);
+                    return 5;
+                }
+            }
+            if (round >= warmup) {
+                unsigned i = round - warmup;
+                draws[k][i] = endDraw - beginDraw;
+                encoding[k][i] = encoded - start;
+                completion[k][i] = done - encoded;
+                total[k][i] = done - start;
+            }
+        }
+    }
+    for (unsigned k = 0; k < 4; ++k) {
+        printf("draws per frame: %u\n", counts[k]);
+        report("draw calls", draws[k], samples, YES);
+        report("CPU encode including draws", encoding[k], samples, YES);
+        report("commit through completion", completion[k], samples, YES);
+        report("encode through completion", total[k], samples, YES);
+    }
+    printf("verified %u frames (%u pixels each)\n", 4 * (warmup + samples), side * side);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -91,8 +209,9 @@ int main(int argc, char **argv) {
     }
     const char *mode = argc > 1 ? argv[1] : "render";
     BOOL isCompute = !strcmp(mode, "compute"), isSubmit = !strcmp(mode, "submit"), isBw = !strcmp(mode, "bandwidth");
-    if (!isCompute && !isSubmit && !isBw && strcmp(mode, "render")) {
-      fprintf(stderr, "usage: metalbench render|compute [seconds] [iterations] [width] [height] | submit [seconds] [iterations] [width] [height] | bandwidth [seconds] [MiB]\n");
+    BOOL isBatch = !strcmp(mode, "drawbatch");
+    if ((isBatch && argc != 2) || (!isBatch && !isCompute && !isSubmit && !isBw && strcmp(mode, "render"))) {
+      fprintf(stderr, "usage: metalbench render|compute [seconds] [iterations] [width] [height] | submit [seconds] [iterations] [width] [height] | bandwidth [seconds] [MiB] | drawbatch\n");
       return 64;
     }
     double secs = argc > 2 ? atof(argv[2]) : (isSubmit || isBw ? 10 : 20);
@@ -111,6 +230,7 @@ int main(int argc, char **argv) {
       if (!dev) dev = MTLCreateSystemDefaultDevice();
     }
     if (!dev) { fprintf(stderr, "NO METAL DEVICE\n"); return 1; }
+    if (isBatch) return drawBatch(dev);
     if (isBw)
       printf("device: %s; mode bandwidth, 2 x %llu MiB buffers, %.0f s\n", dev.name.UTF8String,
              (unsigned long long)(bwBytes >> 20), secs);
@@ -210,8 +330,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < slots; i++) dispatch_semaphore_signal(inflight);
     double total = lastDone - t0;
     printf("frames %ld in %.2f s = %.1f frames/s; GPU errors %ld\n", done, total, done / total, nerr);
-    report("wall per frame", wall, n);
-    report("GPU per frame ", gpu, ngpu);
+    report("wall per frame", wall, n, NO);
+    report("GPU per frame ", gpu, ngpu, NO);
     if (isBw && ngpu) {   // report() sorted gpu[]
       printf("bandwidth GB/s (read + write, by GPU time): median %.1f best %.1f\n",
              2.0 * bwBytes / gpu[ngpu / 2] / 1e9, 2.0 * bwBytes / gpu[0] / 1e9);
