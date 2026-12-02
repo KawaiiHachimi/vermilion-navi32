@@ -10,12 +10,12 @@
 
 #include "PhxPipe2.h"
 #include "PhxSwitchABI.h"
-#include "phx_s2_plan_1080p60.inc"
-#include "phx_s2_plan_head1_1920.inc"
-#include "phx_s2_plan_1080p144.inc"
-#include "phx_s2_plan_head1_1920_144.inc"
-#include "phx_s2_plan_1080p165.inc"          // b108 SCDC2: Linux's 11-01 capture (mode 1080p165)
-#include "phx_s2_plan_head1_1920_165.inc"
+#include "plans/phx_s2_plan_1080p60.inc"
+#include "plans/phx_s2_plan_head1_1920.inc"
+#include "plans/phx_s2_plan_1080p144.inc"
+#include "plans/phx_s2_plan_head1_1920_144.inc"
+#include "plans/phx_s2_plan_1080p165.inc"          // b108 SCDC2: Linux's 11-01 capture (mode 1080p165)
+#include "plans/phx_s2_plan_head1_1920_165.inc"
 
 // The BIF index pair is shared state: each index + data triple runs under gMmIdxLock (phx_globals.cpp) with interrupts
 // off, so no other user of the pair (ReadRegs/WriteReg of BAR5 dwords 0-6 take the same lock; nothing else in the kext

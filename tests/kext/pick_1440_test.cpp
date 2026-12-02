@@ -6,11 +6,11 @@
 #define PHX_PIPE_DIG 4
 #include "PhxPipe0.h"
 
-#include "phx_p0_plan_1440p60n32.inc"
-#include "phx_p0_plan_1440p100n32.inc"
-#include "phx_p0_plan_1440p120n32.inc"
-#include "phx_p0_plan_1440p144n32.inc"
-#include "phx_p0_plan_1440p165n32.inc"
+#include "plans/phx_p0_plan_1440p60n32.inc"
+#include "plans/phx_p0_plan_1440p100n32.inc"
+#include "plans/phx_p0_plan_1440p120n32.inc"
+#include "plans/phx_p0_plan_1440p144n32.inc"
+#include "plans/phx_p0_plan_1440p165n32.inc"
 
 #include <cstdio>
 #include <cstring>

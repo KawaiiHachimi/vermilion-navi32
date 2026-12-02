@@ -192,7 +192,7 @@ The display engine (DCN 3.2) is the most board- and monitor-specific part.
 - **Other refresh rates and the second monitor** need DCN register values for timing, clocks, watermarks, DET and
   prefetch. Linux computes them with its DML library; Vermilion doesn't contain DML. leolivm captured the values
   Linux wrote for each mode on his monitors and stored them as **plans**: lists of `(register, value, mask)` steps
-  in `src/vermilion-boot/phx_*_plan_*.inc`. The engines in `PhxPipe0.h` and `PhxPipe2.h` pick a plan by the current
+  in `src/vermilion-boot/plans/phx_*_plan_*.inc`. The engines in `PhxPipe0.h` and `PhxPipe2.h` pick a plan by the current
   OTG totals and refuse anything they don't recognise.
 - So **a new monitor or resolution needs new captures.** The current plans only cover 1080p at 60/144/165 Hz. The
   steps for 1440p are in [XTX.md](XTX.md).

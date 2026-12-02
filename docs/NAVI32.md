@@ -37,14 +37,14 @@ MKSDK=/path/to/MacKernelSDK scripts/build/accel.sh
 
 ## The display plan
 
-`src/vermilion-boot/phx_p0_plan_1080p60n32.inc` is generated from a Linux register capture of this exact board:
+`src/vermilion-boot/plans/phx_p0_plan_1080p60n32.inc` is generated from a Linux register capture of this exact board:
 
 ```sh
 python3 tools/capture/navi32_dump_to_regs.py <dcn_pipe dump> --out regs.txt
-python3 tools/capture/p0plan_from_regs.py --template src/vermilion-boot/phx_p0_plan_1080p60.inc \
+python3 tools/capture/p0plan_from_regs.py --template src/vermilion-boot/plans/phx_p0_plan_1080p60.inc \
     --regs regs.txt --name 1080p60n32 --hz 60 --pclk 148500 --depth 8 --dig-shift 0x300 --fill-from-template \
-    --source 'Linux amdgpu on the RX 7800 XT, DIG4/DP4, 1080p60' > src/vermilion-boot/phx_p0_plan_1080p60n32.inc
-python3 tools/capture/navi32_plan_check.py src/vermilion-boot/phx_p0_plan_1080p60n32.inc regs.txt --abs
+    --source 'Linux amdgpu on the RX 7800 XT, DIG4/DP4, 1080p60' > src/vermilion-boot/plans/phx_p0_plan_1080p60n32.inc
+python3 tools/capture/navi32_plan_check.py src/vermilion-boot/plans/phx_p0_plan_1080p60n32.inc regs.txt --abs
 ```
 
 **The board's real plan is `phx_p0_plan_1440p60n32.inc`**, generated from a live Linux read of the card
@@ -189,7 +189,7 @@ it reports is 11.0.3. Apply it with `scripts/build/radv.sh apply` on a machine w
 | `src/vermilion-boot/PhxPipe0.h` | `PHX_PIPE_DIG` / `PHX_PIPE_OTG` / `PHX_PIPE_HPD`: the shell's DIG/DP registers, the allow tables and the pipe-1 OTG |
 | `src/vermilion-boot/phx_pipe0.cpp` | includes the board's plan when `PHX_PIPE_DIG == 4` |
 | `src/vermilion-boot/PhxDpbFix.h` | the retrain's registers follow `PHX_PIPE_DIG` / `PHX_PIPE_HPD` |
-| `src/vermilion-boot/phx_p0_plan_1080p60n32.inc` | the generated plan (new file) |
+| `src/vermilion-boot/plans/phx_p0_plan_1080p60n32.inc` | the generated plan (new file) |
 | `src/vermilion-boot/Info.plist`, `src/vermilion-accel/Info.plist` | match `0x747e1002` |
 | `src/vermilion-boot/build.sh`, `scripts/build/kext.sh` | `PHX_PIPE_*` plumbing, `ASIC=navi32` |
 | `tools/firmware/fw-navi32.lock`, `fetch_firmware.sh --lock` | the Navi 32 microcode set |
@@ -219,10 +219,10 @@ monitor **already at the mode to capture** (the plan is steady state). Root is n
 tools/capture/navi32_linux_capture_ssh.sh user@linux-box navi32-regs-1440p60.txt
 
 # then, locally: the plan from that read, with no template values at all
-python3 tools/capture/p0plan_from_regs.py --template src/vermilion-boot/phx_p0_plan_1080p60.inc \
+python3 tools/capture/p0plan_from_regs.py --template src/vermilion-boot/plans/phx_p0_plan_1080p60.inc \
     --regs navi32-regs-1440p60.txt --name 1440p60n32 --hz 60 --pclk 296500 --depth 8 --dig-shift 0x300 \
-    --source 'Linux amdgpu on the RX 7800 XT, DIG4/DP4, 1440p60' > src/vermilion-boot/phx_p0_plan_1440p60n32.inc
-python3 tools/capture/navi32_plan_check.py src/vermilion-boot/phx_p0_plan_1440p60n32.inc navi32-regs-1440p60.txt --abs
+    --source 'Linux amdgpu on the RX 7800 XT, DIG4/DP4, 1440p60' > src/vermilion-boot/plans/phx_p0_plan_1440p60n32.inc
+python3 tools/capture/navi32_plan_check.py src/vermilion-boot/plans/phx_p0_plan_1440p60n32.inc navi32-regs-1440p60.txt --abs
 ```
 
 The pipeline was exercised end to end with a synthetic node: 61 registers read, plan generated with **todo 0** (no

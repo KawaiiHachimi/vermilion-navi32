@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-# p0odm_from_trace.py: a pipe-0 ODM 2:1 mode-set plan (src/vermilion-boot/phx_p0odm_<name>.inc) from a Linux display capture
+# p0odm_from_trace.py: a pipe-0 ODM 2:1 mode-set plan (src/vermilion-boot/plans/phx_p0odm_<name>.inc) from a Linux display capture
 # (tools/capture/linux_display_capture.py v2: <step>/trace-modeset.txt with amdgpu_dc_wreg lines and phxcap/dmubcmd lines).
 #
 # Linux's mode set is replayed in Linux's order, cut down to what a 1440p ODM switch on the XTX machine needs:
@@ -21,7 +21,7 @@
 # from Linux v6.8 optc1/optc32, dcn32 power gating, hubp2_set_blank, enc1/enc32 stream encoder).
 #
 #   python3 tools/capture/p0odm_from_trace.py --trace <cap>/240/trace-modeset.txt --until 246.5262 --name 1440p240 \
-#       --source "Linux 7.2.15, capture 2026-11-20 065140, 144 -> 240" > src/vermilion-boot/phx_p0odm_1440p240.inc
+#       --source "Linux 7.2.15, capture 2026-11-20 065140, 144 -> 240" > src/vermilion-boot/plans/phx_p0odm_1440p240.inc
 import argparse, os, re, sys
 
 SEG = [0x12, 0xC0, 0x34C0, 0x9000]

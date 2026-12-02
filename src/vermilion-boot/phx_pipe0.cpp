@@ -50,21 +50,21 @@
 #if PHX_PIPE_DIG == 4
 // Every plan of this board comes from a live Linux register read of the same mode on the same monitor
 // (tools/capture/captures/navi32-*.txt): 2560x1440 at 60/100/120/144/165 and 1920x1080 at 60, all 10 bpc.
-#include "phx_p0_plan_1080p60n32.inc"
-#include "phx_p0_plan_1440p60n32.inc"
-#include "phx_p0_plan_1440p100n32.inc"
-#include "phx_p0_plan_1440p120n32.inc"
-#include "phx_p0_plan_1440p144n32.inc"
-#include "phx_p0_plan_1440p165n32.inc"
+#include "plans/phx_p0_plan_1080p60n32.inc"
+#include "plans/phx_p0_plan_1440p60n32.inc"
+#include "plans/phx_p0_plan_1440p100n32.inc"
+#include "plans/phx_p0_plan_1440p120n32.inc"
+#include "plans/phx_p0_plan_1440p144n32.inc"
+#include "plans/phx_p0_plan_1440p165n32.inc"
 #else
-#include "phx_p0_plan_1080p60.inc"
+#include "plans/phx_p0_plan_1080p60.inc"
 #endif
-#include "phx_p0_plan_1080p144.inc"
-#include "phx_p0_plan_1080p144a60.inc"
-#include "phx_p0_plan_1080p144a165.inc"   // SCDC2: the AOC at 144 next to the Acer at 1080p165 (from Linux)
-#include "phx_p0_plan_1440p60.inc"    // b128: the XTX machine's GOP mode (read on macOS)
-#include "phx_p0_plan_1440p120.inc"   // b128: Linux, 10 bpc, HBR2 x4
-#include "phx_p0_plan_1440p144.inc"   // b128: Linux, 8 bpc, HBR2 x4
+#include "plans/phx_p0_plan_1080p144.inc"
+#include "plans/phx_p0_plan_1080p144a60.inc"
+#include "plans/phx_p0_plan_1080p144a165.inc"   // SCDC2: the AOC at 144 next to the Acer at 1080p165 (from Linux)
+#include "plans/phx_p0_plan_1440p60.inc"    // b128: the XTX machine's GOP mode (read on macOS)
+#include "plans/phx_p0_plan_1440p120.inc"   // b128: Linux, 10 bpc, HBR2 x4
+#include "plans/phx_p0_plan_1440p144.inc"   // b128: Linux, 8 bpc, HBR2 x4
 
 static phxp0::State gP0;
 static int gP0Enable;          // debug.phxpipe0_enable

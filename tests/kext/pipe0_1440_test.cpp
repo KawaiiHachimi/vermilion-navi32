@@ -5,13 +5,13 @@
 // SIZE_CURRENT following SIZE, and a DAL callback that moves DENTIST as the PMFW does.
 //   c++ -std=c++17 -Wall -Wextra -Werror -I src/vermilion-boot -o /tmp/pipe0_1440_test tests/kext/pipe0_1440_test.cpp && /tmp/pipe0_1440_test
 #include "PhxPipe0.h"
-#include "phx_p0_plan_1080p60.inc"
-#include "phx_p0_plan_1080p144.inc"
-#include "phx_p0_plan_1080p144a60.inc"
-#include "phx_p0_plan_1080p144a165.inc"
-#include "phx_p0_plan_1440p60.inc"
-#include "phx_p0_plan_1440p120.inc"
-#include "phx_p0_plan_1440p144.inc"
+#include "plans/phx_p0_plan_1080p60.inc"
+#include "plans/phx_p0_plan_1080p144.inc"
+#include "plans/phx_p0_plan_1080p144a60.inc"
+#include "plans/phx_p0_plan_1080p144a165.inc"
+#include "plans/phx_p0_plan_1440p60.inc"
+#include "plans/phx_p0_plan_1440p120.inc"
+#include "plans/phx_p0_plan_1440p144.inc"
 #include <cmath>
 #include <cstdio>
 #include <cstring>

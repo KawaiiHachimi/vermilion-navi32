@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """navi32_linux_capture.py: read the DCN registers a Vermilion plan needs, on Linux.
 
-The plan for a board (src/vermilion-boot/phx_p0_plan_*.inc) is built from a register read of the mode it
+The plan for a board (src/vermilion-boot/plans/phx_p0_plan_*.inc) is built from a register read of the mode it
 drives, and 13 HUBPREQ0 (prefetch/watermark) registers of the Navi 32 board are still filled from the
 reference machine. This script produces that read: for each register of a list it preads 4 bytes from the DC
 debugfs node at absolute dword index * 4 - the same addressing Vermilion uses, so no DMU-segment arithmetic -

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-# p0plan_from_regs.py: a pipe-0 plan (src/vermilion-boot/phx_p0_plan_<mode>.inc, PhxPipe0.h) from a register read.
+# p0plan_from_regs.py: a pipe-0 plan (src/vermilion-boot/plans/phx_p0_plan_<mode>.inc, PhxPipe0.h) from a register read.
 #
 # The register list, groups, masks and flags come from an existing plan (the template, upstream's
 # phx_p0_plan_1080p144.inc); every value from a register read of the target mode:
@@ -14,7 +14,7 @@
 # for 8 / 10 bpc on this card (capture 2026-11-20) or the firmware's for 12.
 #
 #   python3 tools/capture/p0plan_from_regs.py --regs <file> --name 1440p120 --hz 120 --pclk 497750 --dentist 0x22 \
-#       --depth 10 --source "Linux 7.2.15, LG ULTRAGEAR+ CTA DTD 2: 497750 kHz 2720x1525" > src/vermilion-boot/phx_p0_plan_1440p120.inc
+#       --depth 10 --source "Linux 7.2.15, LG ULTRAGEAR+ CTA DTD 2: 497750 kHz 2720x1525" > src/vermilion-boot/plans/phx_p0_plan_1440p120.inc
 import argparse, re, sys
 
 DEPTH = {   # bpc: (FMT0_FMT_BIT_DEPTH_CONTROL, DP_COMPONENT_DEPTH << 24, MISC0 << 24)
@@ -49,7 +49,7 @@ def load_template(path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--template", default="src/vermilion-boot/phx_p0_plan_1080p144.inc")
+    ap.add_argument("--template", default="src/vermilion-boot/plans/phx_p0_plan_1080p144.inc")
     ap.add_argument("--regs", required=True)
     ap.add_argument("--name", required=True)
     ap.add_argument("--hz", type=int, required=True)
