@@ -825,8 +825,14 @@ bovram_boot(){
   case "$v" in ''|*[!A-Za-z0-9._,\ -]*) echo "bovram: ~/gpu/phxboot-bovram holds '$(echo "$v" | cut -c1-40)': not a list of process names: off"; return 0;; esac
   [ ${#v} -le 127 ] || { echo "bovram: the name list is over 127 characters: off"; return 0; }
   case ",$v," in *,WindowServer,*) echo "bovram: WindowServer stays on system memory (M3): off"; return 0;; esac
-  sysctl -n debug.phxbo_vram_selftest >/dev/null 2>&1 || { echo "bovram: VermilionBoot before b156: off"; return 0; }
-  sysctl -w debug.phxbo_vram_selftest=1 >/dev/null 2>&1; st=$(sysctl -n debug.phxbo_vram_selftest 2>/dev/null)
+  st=$(sysctl -n debug.phxbo_vram_selftest 2>/dev/null) || { echo "bovram: VermilionBoot before b156: off"; return 0; }
+  # Navi 32 bring-up can already have tested and armed the pool after queue adoption.
+  # Testing an active pool is refused, and the kext records the refusal as the last result.
+  if [ "$st" != 1 ]; then
+    [ "$(sysctl -n debug.phxbo_vram 2>/dev/null)" = 0 ] || { echo "bovram: pool not idle and self-test reads '$st': leaving configuration alone"; return 0; }
+    sysctl -w debug.phxbo_vram_selftest=1 >/dev/null 2>&1 || { echo "bovram: self-test request failed: off"; return 0; }
+    st=$(sysctl -n debug.phxbo_vram_selftest 2>/dev/null)
+  fi
   [ "$st" = 1 ] || { echo "bovram: self-test reads '$st', not 1: VRAM BOs stay off"; return 0; }
   sysctl -w debug.phxbo_vram_proc="$v" >/dev/null 2>&1 && [ "$(sysctl -n debug.phxbo_vram_proc 2>/dev/null)" = "$v" ] \
     || { echo "bovram: debug.phxbo_vram_proc not set: off"; return 0; }
