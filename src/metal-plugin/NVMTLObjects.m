@@ -3281,16 +3281,13 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
             nvlog("encoder: begin render FAILED — nothing is recorded for this pipeline");
             if (_pass.sample_pattern.count) [self nvmtlSamplePositionError:@"sample positions: cannot begin requested render pass"];
             return; }
-        _begun = YES; [self nvmtlBeginVisibility]; _passFmt = p->_p.cfmt; _passDepth = p->_p.has_depth; _passSamples = p->_p.samples; nvmtl_vk_pipeline_sig(&p->_p, &_passSig);
+        _begun = YES; [self nvmtlBeginVisibility]; nvmtl_vk_pipeline_sig(&p->_p, &_passSig);
         _passFetch = nvmtl_vk_pipeline_fetch_pass(&p->_p) != 0;
         if (_resolve) { NVMTLTexture *rs = _resolve->_parent ? _resolve->_parent : _resolve; if (rs->_surf) nvmtl_surf_dirty(_cb, rs); }
         nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
         if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
         if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
         [self nvmtlApplyDepthStencil];
-    } else if (!nvmtl_vk_pipeline_compatible(&_passSig, &p->_p)) {
-        static int said; if (said++ < 8) nvlog("G12 setRenderPipelineState: pipeline (fmt %u depth %d) does NOT match the pass in progress "
-            "(fmt %u depth %d) — NOT bound, the earlier pipeline keeps drawing", p->_p.cfmt, p->_p.has_depth, _passFmt, _passDepth);
     } else if (!_passFetch && nvmtl_vk_pipeline_fetch_pass(&p->_p)) {
         // a pipeline that reads [[color(n)]] in a pass begun without input attachments: the pass resumes, loading what
         // was drawn, as a fetch pass (nvmtl_rp_fetch); begin_pass binds this pipeline
