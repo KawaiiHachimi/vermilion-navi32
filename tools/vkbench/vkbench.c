@@ -4,6 +4,9 @@
 // vkbench: the Vulkan twin of tools/metaltest/metalbench.m, for the Linux reference and for RADV on macOS without
 // the Metal plugin and the translator in between. The same Mandelbrot loop, the same sizes, the same output lines.
 //
+//   vkbench info
+//       print selected GPU and driver, then exit before opening a queue.
+//   VKBENCH_PCI_ID=1002:747e requires exactly one device matching this vendor:device pair.
 //   vkbench compute   [seconds=20] [iterations=64] [width=2560] [height=1440]
 //       the Mandelbrot loop as a compute shader writing an RGBA8 storage image (metalbench compute)
 //   vkbench submit    [seconds=10] [iterations=1] [width=16] [height=16]
@@ -25,6 +28,7 @@
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
 #include <stdint.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -147,8 +151,9 @@ static int zerocheck(VkDevice dev, VkQueue q, uint32_t qfi, const VkPhysicalDevi
 int main(int argc, char **argv) {
   const char *mode = argc > 1 ? argv[1] : "compute";
   int isSubmit = !strcmp(mode, "submit"), isBw = !strcmp(mode, "bandwidth"), isZero = !strcmp(mode, "zerocheck");
-  if (!isSubmit && !isBw && !isZero && strcmp(mode, "compute")) {
-    fprintf(stderr, "usage: vkbench compute [seconds] [iterations] [width] [height] | submit [seconds] [iterations] [width] [height] | bandwidth [seconds] [MiB] | zerocheck [rounds] [MiB]\n");
+  int isInfo = !strcmp(mode, "info");
+  if (!isSubmit && !isBw && !isZero && !isInfo && strcmp(mode, "compute")) {
+    fprintf(stderr, "usage: vkbench info | compute [seconds] [iterations] [width] [height] | submit [seconds] [iterations] [width] [height] | bandwidth [seconds] [MiB] | zerocheck [rounds] [MiB]\n");
     return 64;
   }
   double secs = argc > 2 ? atof(argv[2]) : (isSubmit || isBw ? 10 : 20);
@@ -156,6 +161,18 @@ int main(int argc, char **argv) {
   int W = argc > 4 ? atoi(argv[4]) : 2560, H = argc > 5 ? atoi(argv[5]) : 1440;
   uint64_t bwBytes = (uint64_t)(isBw && argc > 3 ? atoi(argv[3]) : 256) << 20;
   if (isSubmit) { W = argc > 4 ? W : 16; H = argc > 5 ? H : 16; if (!iters) iters = 1; }
+
+  const char *pci = getenv("VKBENCH_PCI_ID");
+  unsigned vendor = 0, device = 0;
+  if (pci) {
+    int valid = strlen(pci) == 9 && pci[4] == ':';
+    for (unsigned i = 0; valid && i < 9; ++i)
+      if (i != 4 && !isxdigit((unsigned char)pci[i])) valid = 0;
+    if (!valid || sscanf(pci, "%4x:%4x", &vendor, &device) != 2) {
+      fprintf(stderr, "VKBENCH_PCI_ID expects four hexadecimal digits each for vendor and device, for example 1002:747e\n");
+      return 64;
+    }
+  }
 
   const char *drv = getenv("VKBENCH_DRIVER");
   if (!drv || !*drv) drv = DEFAULT_DRIVER;
@@ -175,16 +192,48 @@ int main(int argc, char **argv) {
   I(vkGetPhysicalDeviceMemoryProperties) I(vkCreateDevice) I(vkGetDeviceProcAddr)
 #undef I
 
-  uint32_t np = 8; VkPhysicalDevice pds[8];
+  uint32_t np = 0;
+  CK(vkEnumeratePhysicalDevices(inst, &np, NULL));
+  if (!np) { fprintf(stderr, "NO VULKAN DEVICE\n"); return 1; }
+  VkPhysicalDevice *pds = calloc(np, sizeof(*pds));
+  if (!pds) return 1;
   CK(vkEnumeratePhysicalDevices(inst, &np, pds));
   VkPhysicalDevice pd = VK_NULL_HANDLE; VkPhysicalDeviceProperties props;
-  for (uint32_t i = 0; i < np; i++) {   // the discrete AMD GPU (Linux may list the iGPU and llvmpipe too)
+  for (uint32_t i = 0; i < np; i++) {
     vkGetPhysicalDeviceProperties(pds[i], &props);
-    if (props.vendorID == 0x1002 && props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { pd = pds[i]; break; }
+    if (pci) {
+      if (props.vendorID != vendor || props.deviceID != device) continue;
+      if (pd) {
+        fprintf(stderr, "Multiple Vulkan devices match PCI %s; select a single device/driver before comparison\n", pci);
+        free(pds); return 1;
+      }
+      pd = pds[i];
+    } else if (props.vendorID == 0x1002 && props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+      pd = pds[i]; break;
+    }
   }
-  if (!pd && np) pd = pds[0];
-  if (!pd) { fprintf(stderr, "NO VULKAN DEVICE\n"); return 1; }
+  if (!pci && !pd && np) pd = pds[0];
+  free(pds);
+  if (!pd) { fprintf(stderr, "NO VULKAN DEVICE matching PCI %s\n", pci ? pci : "(default)"); return 1; }
   vkGetPhysicalDeviceProperties(pd, &props);
+  if (isInfo || pci)
+    printf("PCI GPU: %04x:%04x %s (type %u, Vulkan %u.%u.%u, driver 0x%08x)\n", props.vendorID, props.deviceID, props.deviceName,
+           (unsigned)props.deviceType, VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion),
+           VK_VERSION_PATCH(props.apiVersion), props.driverVersion);
+  if (isInfo) {
+    // VkPhysicalDeviceDriverProperties is a Vulkan 1.2 device property.
+    PFN_vkGetPhysicalDeviceProperties2 getProperties2 =
+       (PFN_vkGetPhysicalDeviceProperties2)gipa(inst, "vkGetPhysicalDeviceProperties2");
+    if (getProperties2 && props.apiVersion >= VK_API_VERSION_1_2) {
+      VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+      VkPhysicalDeviceProperties2 detailed = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
+      getProperties2(pd, &detailed);
+      printf("Vulkan driver: %s (id %u) %s\n", driver.driverName, (unsigned)driver.driverID, driver.driverInfo);
+    }
+    PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
+    if (destroy) destroy(inst, NULL);
+    return 0;
+  }
   uint32_t nq = 16; VkQueueFamilyProperties qf[16];
   vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qf);
   uint32_t qfi = UINT32_MAX;

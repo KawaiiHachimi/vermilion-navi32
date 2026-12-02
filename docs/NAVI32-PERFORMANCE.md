@@ -31,3 +31,21 @@ For large allocations on b169 or newer, compile [large-private-buffer.m](../tool
 ## Cycle 3 — release decision
 
 Run the full API regressions against the exact signed release bundle. For application-level A/B, verify the selected plugin hash for each run, keep the previous complete bundle, and restore it after a temporary benchmark. Use matched before/after controls to separate reboot, memory placement and shader changes. Reserve EFI or AuxKC replacement for a measured kernel change that needs a boot. Keep a known boot path and a rollback copy of every changed file. Capture unresolved regressions and the next experiment in the dated findings.
+
+## Same-board Linux/macOS Vulkan reference
+
+Run the same source revision of `vkbench` on the physical RX 7800 XT under each OS. The runner selects vendor/device `1002:747e`, refuses missing or ambiguous matches, and requires the executable to confirm its selected PCI ID before submitting work. On macOS keep its executable name `vkbench` in the existing VRAM placement list. On Linux use the system Mesa RADV loader configuration. The `info` subcommand prints the selected GPU and driver; it does not create a GPU queue.
+
+```sh
+# Build on macOS (set VULKAN_HEADERS to the Vulkan include directory).
+sh scripts/build/vkbench.sh
+
+# Or build the same C source on Linux (the development headers must be installed).
+mkdir -p build
+cc -O2 -o build/vkbench tools/vkbench/vkbench.c -ldl -lm
+
+# Run separately on each OS, retaining the stdout logs.
+VKBENCH_SECONDS=4 VKBENCH_ROUNDS=3 sh scripts/test/baseline-vulkan.sh ./build/vkbench
+```
+
+Record clocks, power settings, display mode, kernel/driver versions and other GPU activity with each capture. Compare the median GPU times for the same 720p Mandelbrot dispatches (64 and 2,000 iterations), GPU bandwidth for the same 64/256 MiB stream buffers and median/p99 end-to-end latency for the same 16×16 waited compute dispatch. Vulkan success codes in this timing probe cover command completion. Keep independent pixel and numerical correctness tests alongside the timings. Offscreen graphics throughput and physical display pacing require separate matched workloads. Use same-card Linux observations before reporting any native-performance percentage.
