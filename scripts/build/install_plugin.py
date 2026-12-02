@@ -112,7 +112,9 @@ def install(source, target):
             subprocess.run(["codesign", "--verify", "--deep", "--strict", backup], check=True)
             # A rollback may remove libraries introduced by this upgrade. Bind that exception
             # to the exact signed bundle that will occupy our private backup directory.
-            (directory / "previous-cdhash").write_text(old_hash + "\n", encoding="ascii")
+            receipt = directory / "previous-cdhash"
+            with os.fdopen(os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
+                output.write(old_hash + "\n")
         except BaseException:
             shutil.rmtree(directory)
             raise

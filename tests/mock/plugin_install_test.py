@@ -49,7 +49,7 @@ class PluginInstallTest(unittest.TestCase):
 
             def install(bundle, destination=target):
                 return subprocess.run(["sh", ENTRY, "--install-bundle", bundle, "--target", destination],
-                                      capture_output=True, text=True)
+                                      capture_output=True, text=True, umask=0)
             def backups():
                 return list(target.parent.glob(".nvmtl-backup-*/NVMTLDriver.bundle"))
             def snapshot(bundle):
