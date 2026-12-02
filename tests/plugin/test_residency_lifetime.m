@@ -18,6 +18,26 @@ static BOOL membership(id<MTLDevice> device)
     return !set.allocationCount && !set.allocatedSize;
 }
 
+// A command commit uses the set's last committed membership. Only a set commit
+// publishes its pending edits, whether it was attached directly or via the queue.
+static BOOL stagedMembership(id<MTLDevice> device, BOOL useQueue)
+{
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLResidencySet> set = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:NULL];
+    id<MTLBuffer> buffer = [device newBufferWithLength:128 options:MTLResourceStorageModePrivate];
+    if (!set || !buffer || !command) return NO;
+    [set addAllocation:buffer];
+    if (useQueue) [queue addResidencySet:set]; else [command useResidencySet:set];
+    [command commit]; [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted || set.allocatedSize != 0) return NO;
+    [set commit];
+    [set requestResidency];
+    BOOL published = set.allocatedSize > 0;
+    [set endResidency];
+    return published;
+}
+
 static BOOL addressRead(id<MTLDevice> device, id<MTLComputePipelineState> pipeline, BOOL useQueue)
 {
     enum { count = 64 };
@@ -62,6 +82,50 @@ static BOOL addressRead(id<MTLDevice> device, id<MTLComputePipelineState> pipeli
     return YES;
 }
 
+// Plugin-only check for the migration tracker. Holding an Objective-C reference
+// alone would also pass the GPU test until the backing happens to migrate.
+static int residencyPins(id<MTLBuffer> buffer)
+{
+    Ivar field = class_getInstanceVariable(object_getClass(buffer), "_resRefs");
+    if (!field) return -1;
+    const char *object = (const char *)(__bridge void *)buffer;
+    return __atomic_load_n((const int *)(object + ivar_getOffset(field)), __ATOMIC_ACQUIRE);
+}
+
+static BOOL pinsAcrossCommit(id<MTLDevice> device)
+{
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLBuffer> buffer = [device newBufferWithLength:8192 options:MTLResourceStorageModePrivate];
+    id<MTLResidencySet> set = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:NULL];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    if (!queue || !buffer || !set || !event) return NO;
+    id<MTLCommandBuffer> warm = [queue commandBuffer];
+    [warm commit]; [warm waitUntilCompleted];
+
+    __unsafe_unretained id<MTLAllocation> entries[] = {nil, buffer, nil};
+    [set addAllocations:entries count:3];
+    [set requestResidency];
+    if (residencyPins(buffer) != 0) return NO;
+    @autoreleasepool { [set commit]; }
+    if (residencyPins(buffer) != 1) return NO;
+    @autoreleasepool { [set endResidency]; }
+    if (residencyPins(buffer) != 0) return NO;
+
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    [command useResidencySet:set];
+    [command encodeWaitForEvent:event value:1];
+    @autoreleasepool { [command commit]; }
+    const int during = residencyPins(buffer);
+    @autoreleasepool {
+        [set removeAllocations:entries count:3];
+        [set commit];
+    }
+    const int afterRemoval = residencyPins(buffer);
+    event.signaledValue = 1;
+    [command waitUntilCompleted];
+    return during == 1 && afterRemoval == 1 && residencyPins(buffer) == 0;
+}
+
 int main(int argc, const char **argv)
 {
     @autoreleasepool {
@@ -76,10 +140,13 @@ int main(int argc, const char **argv)
         id<MTLComputePipelineState> pipeline = lib ? [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fetch"] error:&error] : nil;
         if (!pipeline) { NSLog(@"compute pipeline: %@", error); return 1; }
         const BOOL members = membership(device);
+        const BOOL staged = stagedMembership(device, NO) && stagedMembership(device, YES);
         const BOOL direct = addressRead(device, pipeline, NO);
         const BOOL queue = addressRead(device, pipeline, YES);
-        printf("membership and commit: %s\ncommand-buffer residency: %s\nqueue residency: %s\n",
-            members ? "pass" : "fail", direct ? "pass" : "fail", queue ? "pass" : "fail");
-        return !(members && direct && queue);
+        printf("membership and commit: %s\nexplicit set commit: %s\ncommand-buffer residency: %s\nqueue residency: %s\n",
+            members ? "pass" : "fail", staged ? "pass" : "fail", direct ? "pass" : "fail", queue ? "pass" : "fail");
+        const BOOL pins = argc == 1 || pinsAcrossCommit(device);
+        if (argc == 2) printf("migration pins through an event wait: %s\n", pins ? "pass" : "fail");
+        return !(members && staged && direct && queue && pins);
     }
 }

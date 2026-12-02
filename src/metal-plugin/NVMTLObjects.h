@@ -147,7 +147,7 @@ extern id gNVMTLMainDevice;
   NSMutableArray *_signals;
   NSMutableArray *_waits;
   NSMutableSet<id<MTLResidencySet>> *_residencySets;
-  NSMutableArray<NSSet *> *_residencySnapshots;
+  NSMutableArray *_residencySnapshots;
 }
 - (void)nvmtlReserveQueue;
 - (void)nvmtlReleaseReservation;
@@ -164,8 +164,9 @@ extern id gNVMTLMainDevice;
   int _stencil; uint32_t _sf[6], _sb[6]; } @end
 @interface NVMTLSamplerState : NSObject <MTLSamplerState> { @public nvk_sampler _s; NSDictionary *_pixelState; uint64_t _resid; } @end
 @interface NVMTLFence : NSObject <MTLFence> { @public id<MTLDevice> _dev; NSString *_label; } @end
-@interface NVMTLResidencySet : NSObject <MTLResidencySet> { @public id<MTLDevice> _dev; NSString *_label; NSMutableSet *_allocs; NSSet *_committedAllocs; }
-- (NSSet *)nvmtlCommittedAllocations;
+@interface NVMTLResidencySet : NSObject <MTLResidencySet> { @public id<MTLDevice> _dev; NSString *_label; NSMutableSet *_allocs; NSSet *_committedAllocs;
+    __weak id _submissionPins; id _requestedPins; BOOL _residencyRequested; }
+- (id)nvmtlPinnedAllocations;
 @end
 @interface NVMTLEvent : NSObject <MTLEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; } @end
 @interface NVMTLSharedEvent : NSObject <MTLSharedEvent> { @public id<MTLDevice> _dev; NSString *_label; uint64_t _value; NSCondition *_condition; NSMutableArray *_notifications; } @end

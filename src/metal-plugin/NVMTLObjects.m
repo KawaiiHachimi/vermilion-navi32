@@ -5431,7 +5431,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     @synchronized ([NVMTLCommandBuffer class]) {
         if (_committed) return;
         if (!_residencySets) _residencySets = [NSMutableSet new];
-        for (NSUInteger i = 0; i < count; i++) [_residencySets addObject:sets[i]];
+        for (NSUInteger i = 0; i < count; i++) if (sets[i]) [_residencySets addObject:sets[i]];
     }
 }
 - (NSMutableDictionary *)userDictionary {
@@ -5694,13 +5694,13 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])sets count:(NSUInteger)count {
     @synchronized ([NVMTLCommandBuffer class]) {
         if (!_residencySets) _residencySets = [NSMutableSet new];
-        for (NSUInteger i = 0; i < count; i++) [_residencySets addObject:sets[i]];
+        for (NSUInteger i = 0; i < count; i++) if (sets[i]) [_residencySets addObject:sets[i]];
     }
 }
 - (void)removeResidencySet:(id<MTLResidencySet>)set { [self removeResidencySets:&set count:1]; }
 - (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])sets count:(NSUInteger)count {
     @synchronized ([NVMTLCommandBuffer class]) {
-        for (NSUInteger i = 0; i < count; i++) [_residencySets removeObject:sets[i]];
+        for (NSUInteger i = 0; i < count; i++) if (sets[i]) [_residencySets removeObject:sets[i]];
     }
 }
 - (void)dealloc { nvmtl_vk_queue_destroy(&_q); }
@@ -5744,21 +5744,40 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 @implementation NVMTLResidencySet
 - (id<MTLDevice>)device { return _dev; }
 - (NSString *)label { return _label; }
-- (NSSet *)nvmtlCommittedAllocations { @synchronized (self) { return _committedAllocs; } }
+- (id)nvmtlPinnedAllocations {
+    @synchronized (self) {
+        if (!_committedAllocs.count) return nil;
+        // Overlapping submissions can share these migration pins. The last owner
+        // drops them, just as a directly bound resource is unpinned at completion.
+        NVMTLResSet *pins = _submissionPins;
+        if (!pins) {
+            pins = [NVMTLResSet new];
+            for (id allocation in _committedAllocs) [pins addObject:allocation];
+            _submissionPins = pins;
+        }
+        return pins;
+    }
+}
 - (uint64_t)allocatedSize {
     uint64_t size = 0;
-    for (id<MTLAllocation> allocation in [self nvmtlCommittedAllocations]) size += allocation.allocatedSize;
+    NSSet *committed;
+    @synchronized (self) { committed = _committedAllocs; }
+    for (id<MTLAllocation> allocation in committed) size += allocation.allocatedSize;
     return size;
 }
-- (void)requestResidency {}
-- (void)endResidency {}
+- (void)requestResidency {
+    @synchronized (self) { _residencyRequested = YES; _requestedPins = [self nvmtlPinnedAllocations]; }
+}
+- (void)endResidency {
+    @synchronized (self) { _residencyRequested = NO; _requestedPins = nil; }
+}
 - (void)addAllocation:(id<MTLAllocation>)allocation { [self addAllocations:&allocation count:1]; }
 - (void)addAllocations:(const id<MTLAllocation> __unsafe_unretained [])allocations count:(NSUInteger)count {
-    @synchronized (self) { for (NSUInteger i = 0; i < count; i++) [_allocs addObject:allocations[i]]; }
+    @synchronized (self) { for (NSUInteger i = 0; i < count; i++) if (allocations[i]) [_allocs addObject:allocations[i]]; }
 }
 - (void)removeAllocation:(id<MTLAllocation>)allocation { [self removeAllocations:&allocation count:1]; }
 - (void)removeAllocations:(const id<MTLAllocation> __unsafe_unretained [])allocations count:(NSUInteger)count {
-    @synchronized (self) { for (NSUInteger i = 0; i < count; i++) [_allocs removeObject:allocations[i]]; }
+    @synchronized (self) { for (NSUInteger i = 0; i < count; i++) if (allocations[i]) [_allocs removeObject:allocations[i]]; }
 }
 - (void)removeAllAllocations { @synchronized (self) { [_allocs removeAllObjects]; } }
 - (BOOL)containsAllocation:(id<MTLAllocation>)allocation { @synchronized (self) { return [_allocs containsObject:allocation]; } }
@@ -5771,7 +5790,14 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
         return count;
     }
 }
-- (void)commit { @synchronized (self) { _committedAllocs = [_allocs copy]; } }
+- (void)commit {
+    @synchronized (self) {
+        if ([_committedAllocs isEqualToSet:_allocs]) return;
+        _committedAllocs = [_allocs copy];
+        _submissionPins = nil;
+        if (_residencyRequested) _requestedPins = [self nvmtlPinnedAllocations];
+    }
+}
 @end
 @implementation NVMTLEvent
 - (instancetype)init { if ((self = [super init])) _condition = [NSCondition new]; return self; }

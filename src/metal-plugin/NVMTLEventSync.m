@@ -846,13 +846,6 @@ static void nvmtl_gsub_ahead_pass1(void) {
             if (!_residencySets) _residencySets = [NSMutableSet new];
             [_residencySets unionSet:_queue->_residencySets];
         }
-        if (_residencySets.count) {
-            _residencySnapshots = [NSMutableArray arrayWithCapacity:_residencySets.count];
-            for (NVMTLResidencySet *set in _residencySets) {
-                NSSet *snapshot = [set nvmtlCommittedAllocations];
-                if (snapshot) [_residencySnapshots addObject:snapshot];
-            }
-        }
         _committed = YES; _commitMarking = YES;
         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
@@ -864,6 +857,15 @@ static void nvmtl_gsub_ahead_pass1(void) {
     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
     // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
+    // The queue reservation is sealed and submit-ahead is waiting on _commitMarking.
+    // Acquiring a migration pin may wait for an in-progress move, outside the queue lock.
+    if (_residencySets.count) {
+        _residencySnapshots = [NSMutableArray arrayWithCapacity:_residencySets.count];
+        for (NVMTLResidencySet *set in _residencySets) {
+            id pins = [set nvmtlPinnedAllocations];
+            if (pins) [_residencySnapshots addObject:pins];
+        }
+    }
     nvmtl_ws_mark_pending(self);
     @synchronized ([NVMTLCommandBuffer class]) {
         _commitMarking = NO;
