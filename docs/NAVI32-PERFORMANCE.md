@@ -14,7 +14,7 @@ sh scripts/build/metalbench.sh
 sh scripts/test/compare-metal.sh /Library/GPUBundles/NVMTLDriver.bundle /path/to/staged/NVMTLDriver.bundle
 ```
 
-The runner measures each workload in A/B/B/A order and reports wall and GPU distributions. Use an idle desktop. Keep display mode, other GPU clients, power settings and placement fixed. If p99 or a control workload moves between repeats, extend the run before attributing the difference.
+The runner includes a pixel-checked draw batch with 1, 16, 64 and 256 draws per frame. It measures each workload in A/B/B/A order and reports wall and GPU distributions. Use an idle desktop. Keep display mode, other GPU clients, power settings and placement fixed. If p99 or a control workload moves between repeats, extend the run before attributing the difference.
 
 ## Cycle 2 — address measured costs
 
@@ -25,6 +25,8 @@ The runner measures each workload in A/B/B/A order and reports wall and GPU dist
 | 3 | Reduce repeated shader specialization work. | Check byte-identical cache keys and outputs over multiple function constants; measure single- and multi-worker runs. Report shader setup latency separately from GPU scores. |
 | 4 | Qualify texture copies by row width, pitch and total bytes. | Compare narrow rows, padded layouts, compressed blocks and 1080p surfaces. Keep candidates with inconsistent controls experimental. |
 | 5 | Investigate device-local heaps, small-buffer pooling and host-image copies. | Verify retention, indirect references, buffer-texture alias extents/alignment and memory budgets under concurrent activity. Check the largest BAR-accessible allocation and the staging fallback on this board. |
+
+For large allocations on b169 or newer, compile [large-private-buffer.m](../tools/validation/large-private-buffer.m) as described in its header and run 64, 384, 640 and 1024 MiB in separate processes. Record the high-pool increase while the allocation is held, usage after exit and the three failure counters. The [hardware record](../.agents/findings/2026-12-03-navi32-b169-and-draw-batches.md) gives the measured reference.
 
 ## Cycle 3 — release decision
 

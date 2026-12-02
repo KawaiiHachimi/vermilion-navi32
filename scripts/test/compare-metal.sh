@@ -20,9 +20,10 @@ candidate=$(resolve_plugin "$2")
 shasum -a 256 "$bench" "$base" "$candidate"
 sw_vers
 sysctl debug.phxbo_vram debug.phxbo_vram_selftest debug.phxbo_vram_proc
-for mode in submit render compute bandwidth; do
+for mode in submit drawbatch render compute bandwidth; do
     case "$mode" in
         submit) set -- submit "$seconds";;
+        drawbatch) set -- drawbatch;;
         render|compute) set -- "$mode" "$seconds" 64 1280 720;;
         bandwidth) set -- bandwidth "$seconds" 64;;
     esac
