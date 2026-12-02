@@ -30,7 +30,7 @@ for mode in submit render compute bandwidth; do
         binary=$base
         [ "$label" = A ] || binary=$candidate
         printf '\n%s %s\n' "$label" "$mode"
-        VERMILION_BENCH_PLUGIN="$binary" "$bench" "$@"
+        "$bench" --plugin "$binary" "$@"
     done
 done
 sysctl debug.nvaccel_iop_fail debug.nvaccel_surface_gpu_timeouts debug.phxfb_flip_timeouts

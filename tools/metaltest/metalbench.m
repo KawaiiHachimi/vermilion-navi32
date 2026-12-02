@@ -23,7 +23,7 @@
 // frame (average, median, 99th percentile, longest) and, where the driver reports them, the GPU time per frame.
 // Exit codes: 0 ok, 1 no Metal device, 2 shader compile failed, 3 pipeline failed, 4 GPU error.
 // Build: scripts/build/metalbench.sh.
-// Set VERMILION_BENCH_PLUGIN to compare a specific executable without replacing the system bundle.
+// Prefix any mode with --plugin <bundle executable> to select a process-local driver.
 #import "../../tests/plugin/test_metal_device.h"
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
@@ -82,6 +82,13 @@ static void report(const char *what, double *v, long n) {
 
 int main(int argc, char **argv) {
   @autoreleasepool {
+    const char *plugin = NULL;
+    if (argc > 1 && !strcmp(argv[1], "--plugin")) {
+      if (argc < 4) { fprintf(stderr, "usage: metalbench --plugin <executable> <mode> [arguments]\n"); return 64; }
+      plugin = argv[2];
+      argc -= 2;
+      argv += 2;
+    }
     const char *mode = argc > 1 ? argv[1] : "render";
     BOOL isCompute = !strcmp(mode, "compute"), isSubmit = !strcmp(mode, "submit"), isBw = !strcmp(mode, "bandwidth");
     if (!isCompute && !isSubmit && !isBw && strcmp(mode, "render")) {
@@ -96,8 +103,7 @@ int main(int argc, char **argv) {
     if (isSubmit) { W = argc > 4 ? W : 16; H = argc > 5 ? H : 16; }
 
     id<MTLDevice> dev = nil;
-    const char *plugin = getenv("VERMILION_BENCH_PLUGIN");
-    if (plugin && *plugin) {
+    if (plugin) {
       dev = openDevice(plugin);
     } else {
       for (id<MTLDevice> d in MTLCopyAllDevices())
