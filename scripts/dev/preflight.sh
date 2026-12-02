@@ -13,7 +13,7 @@
 #      A library that only lives in the System KC (IOGraphicsFamily, for one) fails at boot (seen on the XTX machine
 #      with VermilionAudio 1.7.0, EFI change 31; recorded on branch ownback/dp-hdmi-audio until it merges).
 #   4. kmutil print-diagnostics: what kmutil itself says about loading the bundle on this macOS.
-#   5. VermilionBoot only: PHX_KEXT_BUILD was bumped against fork/main and CHANGELOG.md has a line for it.
+#   5. VermilionBoot only: PHX_KEXT_BUILD was bumped against PREFLIGHT_BASE (default fork/main or the tracking branch) and CHANGELOG.md has a line for it.
 set -u
 KEXT=${1:?usage: preflight.sh <kext bundle> [--opencore|--auxkc]}
 KEXT=${KEXT%/}
@@ -82,10 +82,17 @@ fi
 
 if [ "$EXE" = VermilionBoot ]; then
   cur=$(grep -o -E 'PHX_KEXT_BUILD[[:space:]]+[0-9]+' "$ROOT/src/vermilion-boot/PhxBringup.cpp" | grep -o -E '[0-9]+$' | head -1)
-  base=$(git -C "$ROOT" show fork/main:src/vermilion-boot/PhxBringup.cpp 2>/dev/null | grep -o -E 'PHX_KEXT_BUILD[[:space:]]+[0-9]+' | grep -o -E '[0-9]+$' | head -1)
-  if [ -n "$cur" ] && [ -n "$base" ] && [ "$cur" -gt "$base" ]; then ok "PHX_KEXT_BUILD $cur > fork/main's $base"
-  elif [ -n "$cur" ] && [ "$cur" = "$base" ] && git -C "$ROOT" diff --quiet fork/main -- src/vermilion-boot; then ok "VermilionBoot unchanged against fork/main ($cur)"
-  else bad "PHX_KEXT_BUILD not bumped (now '$cur', fork/main '$base')"; fi
+  ref=${PREFLIGHT_BASE:-}
+  if [ -z "$ref" ]; then
+    if git -C "$ROOT" show-ref --verify --quiet refs/remotes/fork/main; then ref=fork/main
+    else ref=$(git -C "$ROOT" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null) || ref=; fi
+  fi
+  base=$(git -C "$ROOT" show "$ref:src/vermilion-boot/PhxBringup.cpp" 2>/dev/null | grep -o -E 'PHX_KEXT_BUILD[[:space:]]+[0-9]+' | grep -o -E '[0-9]+$' | head -1)
+  if [ -z "$cur" ]; then bad "cannot read PHX_KEXT_BUILD from PhxBringup.cpp"
+  elif [ -z "$ref" ] || [ -z "$base" ]; then skip "no comparable build at '${ref:-tracking branch}'; set PREFLIGHT_BASE to a local ref with VermilionBoot"
+  elif [ "$cur" -gt "$base" ]; then ok "PHX_KEXT_BUILD $cur > $ref ($base)"
+  elif [ "$cur" = "$base" ] && git -C "$ROOT" diff --quiet "$ref" -- src/vermilion-boot; then ok "VermilionBoot unchanged against $ref ($cur)"
+  else bad "PHX_KEXT_BUILD not bumped (now '$cur', $ref '$base')"; fi
   grep -q -E "(^|[^0-9])b?$cur([^0-9]|$)" "$ROOT/src/vermilion-boot/CHANGELOG.md" 2>/dev/null && ok "CHANGELOG.md mentions build $cur" || bad "CHANGELOG.md has no line for build $cur"
 fi
 echo "preflight: $( [ $rc = 0 ] && echo passed || { [ $rc = 2 ] && echo 'incomplete (a check could not run)' || echo FAILED; } )"
