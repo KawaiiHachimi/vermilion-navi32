@@ -6797,19 +6797,27 @@ static void nvmtl_asyncup_finish(uint64_t token)
 void nvmtl_vk_image_upload_barrier(nvk_image *img) { nvmtl_asyncup_finish(nvmtl_asyncup_take(img)); }
 #include "nvmtl_async_surfin.c"
 
+// Metal allows zero bytesPerRow when the entire CPU transfer has one row of
+// texels or compressed blocks. Multiple rows or depth planes still need a pitch.
+static size_t nvmtl_cpu_row_pitch(size_t pitch, size_t row_size, uint32_t rows, uint32_t depth)
+{
+    return !pitch && rows == 1 && depth == 1 ? row_size : pitch;
+}
+
 int nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
                                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level)
 { return nvmtl_vk_image_write_region_level_layer(q, img, src, row_bytes, x, y, w, h, level, 0); }
 int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
                                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer)
 {
-    if (!nvmtl_buffer_copy_image_valid("image_write_region", img)) return -1;
+    if (!src || !nvmtl_buffer_copy_image_valid("image_write_region", img)) return -1;
     if (layer >= (img->layers ? img->layers : 1)) { nvlog("image_write_region: layer %u — this image has %u", layer, img->layers ? img->layers : 1); return -1; }
     { const uint32_t lw = img->w >> level ? img->w >> level : 1, lh = img->h >> level ? img->h >> level : 1;
       if (!w || !h || x > lw || w > lw - x || y > lh || h > lh - y) { nvlog("image_write_region: %ux%u at (%u,%u) is outside %ux%u (level %u)", w, h, x, y, lw, lh, level); return -1; } }
     const size_t bpp = img->bpp ? img->bpp : 4;
     const uint32_t cols = nvmtl_blocks(w, img->bw), rows = nvmtl_blocks(h, img->bh);
     if (img->bw > 1 && ((x % img->bw) || (y % img->bh))) { nvlog("image_write_region: origin (%u,%u) is not block-aligned (%ux%u blocks)", x, y, img->bw, img->bh); return -1; }
+    row_bytes = nvmtl_cpu_row_pitch(row_bytes, (size_t)cols * bpp, rows, 1);
     if (row_bytes < (size_t)cols * bpp) { nvlog("image_write_region: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
     const size_t bytes = (size_t)cols * rows * bpp;
     // Decide sync vs async. Async gives the upload its own staging buffer + command buffer so the submission
@@ -6856,7 +6864,7 @@ int nvmtl_vk_image_read_region_level(nvk_queue *q, nvk_image *img, void *dst, si
 int nvmtl_vk_image_read_region_level_layer(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes,
                                      uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer)
 {
-    if (!nvmtl_buffer_copy_image_valid("image_read_region", img)) return -1;
+    if (!dst || !nvmtl_buffer_copy_image_valid("image_read_region", img)) return -1;
     nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
     if (layer >= (img->layers ? img->layers : 1)) { nvlog("image_read_region: layer %u — this image has %u", layer, img->layers ? img->layers : 1); return -1; }
     { const uint32_t lw = img->w >> level ? img->w >> level : 1, lh = img->h >> level ? img->h >> level : 1;
@@ -6864,6 +6872,7 @@ int nvmtl_vk_image_read_region_level_layer(nvk_queue *q, nvk_image *img, void *d
     const size_t bpp = img->bpp ? img->bpp : 4;
     const uint32_t cols = nvmtl_blocks(w, img->bw), rows = nvmtl_blocks(h, img->bh);
     if (img->bw > 1 && ((x % img->bw) || (y % img->bh))) { nvlog("image_read_region: origin (%u,%u) is not block-aligned", x, y); return -1; }
+    row_bytes = nvmtl_cpu_row_pitch(row_bytes, (size_t)cols * bpp, rows, 1);
     if (row_bytes < (size_t)cols * bpp) { nvlog("image_read_region: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
     nvk_buffer stage;
     if (nvmtl_vk_stage(q, (size_t)cols * rows * bpp, &stage)) return -1;
@@ -6903,6 +6912,7 @@ int nvmtl_vk_transfer_volume(nvk_queue *q, nvk_image *img, const void *src, void
     if (x % bw || y % bh || (w % bw && x + w != lw) || (h % bh && y + h != lh)) return -1;
     size_t row_size = (size_t)nvmtl_blocks(w, bw) * (img->bpp ? img->bpp : 4);
     uint32_t rows = nvmtl_blocks(h, bh);
+    row_pitch = nvmtl_cpu_row_pitch(row_pitch, row_size, rows, depth);
     if (row_pitch < row_size || row_pitch > SIZE_MAX / rows) return -1;
     size_t plane_size = row_size * rows;
     if (!image_pitch) image_pitch = row_pitch * rows;
