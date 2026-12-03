@@ -2,6 +2,8 @@
 
 Use the same physical RX 7800 XT and the same workload to measure a driver change. Compare the installed plugin with a separately staged candidate first. Change boot configuration and plugin versions in separate experiments.
 
+The [resource roadmap](NAVI32-RESOURCE-ROADMAP.md) sets the P0–P6 gates. The [b170 P0 hardware record](../.agents/findings/2026-12-03-navi32-resource-p0.md) gives the initial same-card measurements.
+
 ## Cycle 1 — qualify the baseline
 
 1. Record macOS and benchmark versions, loaded boot build, plugin executable SHA-256 and the available Metal device. Record `debug.phxbo_vram`, `debug.phxbo_vram_selftest`, `debug.phxbo_vram_proc` and `debug.phxbo_vram_stat`. Mode 1 alone does not qualify allocations. The self-test must read 1, the client process must be in the configured list, and the pool must report no broken clears.

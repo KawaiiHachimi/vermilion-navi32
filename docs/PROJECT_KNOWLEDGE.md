@@ -79,6 +79,8 @@ The "Thread" column is the series thread in [ROADMAP.md](../ROADMAP.md) that own
 
 ## Known-good configuration (2026-11-23)
 
+The RX 7800 XT board subsequently booted b170. Its [P0 qualification](../.agents/findings/2026-12-03-navi32-resource-p0.md) records physical backing, heap and pressure tests, and the b169 rollback.
+
 The separate RX 7800 XT board booted VermilionBoot b169 on December 3. The [Navi 32 hardware record](../.agents/findings/2026-12-03-navi32-b169-and-draw-batches.md) identifies the installed components, rollback bundle and qualification workloads.
 
 The configuration the owner uses every day. Change it only through the active thread, one EFI change per boot, and
