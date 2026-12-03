@@ -276,7 +276,21 @@ static int nvmtl_res1_on(void) {
 #define NVMTL_EPN 256
 static _Atomic uint64_t gRes2Epoch = 1, gRes2Drained;
 static _Atomic int gRes2EpLive[NVMTL_EPN];
-static uint64_t nvmtl_ep_enter(void) { const uint64_t e = atomic_load(&gRes2Epoch); atomic_fetch_add(&gRes2EpLive[e % NVMTL_EPN], 1); return e; }
+// A recorder can capture a view before its first submission. Register it once,
+// and never join an epoch that a concurrent drain has already closed.
+static int nvmtl_res2_on(void);
+static os_unfair_lock gRes2EpLock = OS_UNFAIR_LOCK_INIT;
+static void nvmtl_ep_enter(NVMTLCommandBuffer *cb) {
+    if (__atomic_load_n(&cb->_rep, __ATOMIC_ACQUIRE) || !nvmtl_res2_on()) return;
+    os_unfair_lock_lock(&gRes2EpLock);
+    if (!__atomic_load_n(&cb->_rep, __ATOMIC_RELAXED)) {
+        uint64_t e = atomic_load(&gRes2Epoch);
+        if (e <= atomic_load(&gRes2Drained)) e = atomic_fetch_add(&gRes2Epoch, 1) + 1;
+        atomic_fetch_add(&gRes2EpLive[e % NVMTL_EPN], 1);
+        __atomic_store_n(&cb->_rep, e, __ATOMIC_RELEASE);
+    }
+    os_unfair_lock_unlock(&gRes2EpLock);
+}
 static _Atomic unsigned gGraveN;
 static void nvmtl_res2_cb_done(NVMTLCommandBuffer *cb) {
     const uint64_t e = __atomic_exchange_n(&cb->_rep, 0, __ATOMIC_ACQ_REL);
@@ -285,9 +299,11 @@ static void nvmtl_res2_cb_done(NVMTLCommandBuffer *cb) {
     if (atomic_load(&gGraveN) || atomic_load(&gRes2Scan)) nvmtl_res2_kick(0);
 }
 static void nvmtl_ep_drain(void) {
+    os_unfair_lock_lock(&gRes2EpLock);
     const uint64_t cur = atomic_load(&gRes2Epoch); uint64_t d = atomic_load(&gRes2Drained);
-    while (d + 1 < cur && atomic_load(&gRes2EpLive[(d + 1) % NVMTL_EPN]) == 0) d++;
+    while (d < cur && atomic_load(&gRes2EpLive[(d + 1) % NVMTL_EPN]) == 0) d++;
     atomic_store(&gRes2Drained, d);
+    os_unfair_lock_unlock(&gRes2EpLock);
 }
 static uint64_t nvmtl_ep_now(void) { return atomic_load(&gRes2Epoch); }
 static BOOL nvmtl_ep_room(void) { return atomic_load(&gRes2Epoch) + 2 - atomic_load(&gRes2Drained) < NVMTL_EPN; }
@@ -320,9 +336,10 @@ static void nvmtl_grave_put(const nvk_image *old) {
         nvlog("residency (res2): graveyard realloc FAILED - an old %llu MB backing is LEAKED, not freed in use", (unsigned long long)(old->alloc >> 20)); }
     os_unfair_lock_unlock(&gGraveLock);
 }
-static int gRes2On = -1; static uint64_t gRes2Cold, gRes2Hot, gRes2Margin;
+static _Atomic int gRes2On = -1; static uint64_t gRes2Cold, gRes2Hot, gRes2Margin;
 static int nvmtl_res2_on(void) {
-    if (gRes2On < 0) {
+    static dispatch_once_t config;
+    dispatch_once(&config, ^{
         const char *e = getenv("NVMTL_NO_RES2"), *c = getenv("NVMTL_RES2_COLD"), *h = getenv("NVMTL_RES2_HOT"), *m = getenv("NVMTL_RES2_MARGIN_MB");
         gRes2Cold = c && *c ? strtoull(c, NULL, 10) : 600;
         gRes2Hot = h && *h ? strtoull(h, NULL, 10) : 120;
@@ -332,7 +349,7 @@ static int nvmtl_res2_on(void) {
         gRes2On = (en && en[0] == '1');
         nvlog("residency (res2): LRU page-off/page-on %s (NVMTL_RES2=%s) - cold %llu ticks, hot %llu ticks, margin %llu MB",
               gRes2On ? "ON" : "OFF", getenv("NVMTL_RES2") ? getenv("NVMTL_RES2") : "unset", (unsigned long long)gRes2Cold, (unsigned long long)gRes2Hot, (unsigned long long)(gRes2Margin >> 20));
-    }
+    });
     return gRes2On;
 }
 static BOOL nvmtl_res2_movable(NVMTLTexture *t) {
@@ -959,6 +976,10 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
 - (void)removeAllDebugMarkers {}
 void nvmtl_vk_buffer_retire(nvk_buffer *b);
 - (void)dealloc {
+    // Retiring an import clears its mapping. Save the original arguments
+    // before destroying either the Shared import or a Managed shadow import.
+    void *hostForDealloc = _hostPtr ?: (_shadow.imported ? _shadow.map : _b.map);
+    NSUInteger hostLength = (NSUInteger)(_hostLen ?: _b.size);
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
     for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
     free(_bpk); _bpk = NULL; _nbpk = 0;
@@ -966,7 +987,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
                     [h nvmtlReturnRange:_heapOffset length:c placed:_subPlaced]; }
     if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
-                        d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
+                        d(hostForDealloc, hostLength); } }
 - (MTLStorageMode)storageMode { return _storage; }
 - (void *)contents { nvmtl_buf_settle(self); return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
@@ -5484,6 +5505,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     @synchronized ([NVMTLCommandBuffer class]) { if (!_userDictionary) _userDictionary = [NSMutableDictionary new]; return _userDictionary; }
 }
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+    nvmtl_ep_enter(self);
     nvmtl_g79_flush(self);
     NVMTLParallelRenderCommandEncoder *p = [NVMTLParallelRenderCommandEncoder new];
     _nEnc++;
@@ -5496,6 +5518,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     return p;
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+    nvmtl_ep_enter(self);
     nvmtl_g79_flush(self);
     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
     _nEnc++;
@@ -5642,6 +5665,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
         [self waitUntilCompleted]; nvtrace("CB done #%lu status %ld", k, (long)self.status); }
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+    nvmtl_ep_enter(self);
     NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t {
@@ -5653,10 +5677,12 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)d { return nil; }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    nvmtl_ep_enter(self);
     nvmtl_g79_flush(self);
     NVMTLBlitCommandEncoder *e = [NVMTLBlitCommandEncoder new]; e->_cb = self; e->_owner = self; _nEnc++; return e;
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+    nvmtl_ep_enter(self);
     nvmtl_g79_flush(self);
     NVMTLAccelerationStructureCommandEncoder *e = [NVMTLAccelerationStructureCommandEncoder new]; e->_cb = self; e->_owner = self; _nEnc++; return e;
 }
@@ -5684,8 +5710,8 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     }
 }
 - (void)dealloc {
-    nvmtl_res2_cb_done(self);
     if (!_committed && _c.cb) nvmtl_vk_cmd_abandon(&_c);
+    nvmtl_res2_cb_done(self);
     [self nvmtlReleaseCapacity];
     @synchronized ([NVMTLCommandBuffer class]) {
         [self nvmtlReleaseReservation];

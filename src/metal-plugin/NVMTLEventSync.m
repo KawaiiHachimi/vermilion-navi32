@@ -847,7 +847,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
             [_residencySets unionSet:_queue->_residencySets];
         }
         _committed = YES; _commitMarking = YES;
-        if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
+        nvmtl_ep_enter(self);
         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
         [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
         if (nvmtl_ws_cdcopy_on()) nvmtl_ws_note_display(self, nvmtl_probe_waitcommit);

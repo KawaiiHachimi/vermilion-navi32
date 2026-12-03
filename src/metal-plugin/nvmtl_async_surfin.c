@@ -57,7 +57,7 @@ static void nvmtl_surfin_reap(void)
 }
 static int nvmtl_surfin_async(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes)
 {
-    if (!nvmtl_async_surface_in()) return NVMTL_SURFIN_SYNC;
+    if (!nvmtl_async_surface_in() || img->placed) return NVMTL_SURFIN_SYNC;
     const size_t bpp = img->bpp ? img->bpp : 4;
     const uint32_t cols = nvmtl_blocks(img->w, img->bw), rows = nvmtl_blocks(img->h, img->bh);
     if (row_bytes < (size_t)cols * bpp) return NVMTL_SURFIN_SYNC;   // the synchronous path logs and refuses it
@@ -91,7 +91,7 @@ static int nvmtl_surfin_async(nvk_queue *q, nvk_image *img, const void *src, siz
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
     pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
     img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    if (nvmtl_vk_submit_begin_at(c, &au->infl, "surface upload async")) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
+    if (nvmtl_submit_begin(c, &au->infl, "surface upload async", false)) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
     pthread_mutex_lock(&g_asyncup_mutex);
     if (g_surfin_n >= NVMTL_SURFIN_N) {   // another thread filled the table since the check: this one waits after all
         pthread_mutex_unlock(&g_asyncup_mutex);

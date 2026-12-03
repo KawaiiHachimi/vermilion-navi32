@@ -37,14 +37,11 @@ typedef enum {
     NVMTL_UP_SUBMIT_ASYNC = 1,   // submit without waiting; the caller records the handle with nvmtl_up_set
 } nvmtl_up_submit;
 
-// Decide how to submit a new upload to an image. If a previous async upload to THIS image is still in
-// flight, it must be finished first: its handle is returned through *finish_first (0 means none). The submit
-// mode is async only when the flag is on.
-static inline nvmtl_up_submit nvmtl_up_before_upload(const nvmtl_up_state *s, int async_flag,
-                                                     uint64_t *finish_first)
+// Aliased image storage can also be written by another Metal resource. Its
+// upload must have completed when control returns to that resource's caller.
+static inline nvmtl_up_submit nvmtl_up_before_upload(int async_flag, int exclusive_backing)
 {
-    *finish_first = s ? s->infl : 0;
-    return async_flag ? NVMTL_UP_SUBMIT_ASYNC : NVMTL_UP_SUBMIT_WAIT;
+    return async_flag && exclusive_backing ? NVMTL_UP_SUBMIT_ASYNC : NVMTL_UP_SUBMIT_WAIT;
 }
 
 // What a consumer (destroy, readback, CPU map, surface-out) must finish before touching the image's memory:

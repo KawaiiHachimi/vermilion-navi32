@@ -6186,7 +6186,12 @@ int nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who)
     const int r = nvmtl_vk_submit_begin_at(c, &f, who);
     return r ? r : nvmtl_vk_submit_finish(&f);
 }
+static int nvmtl_submit_begin(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who, bool flush_pending);
 int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
+{
+    return nvmtl_submit_begin(c, f, who, true);
+}
+static int nvmtl_submit_begin(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who, bool flush_pending)
 {
     nvmtl_subwho_note(who, 0);
     memset(f, 0, sizeof *f); f->c = c;
@@ -6201,7 +6206,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
         pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->timing_pool, 1);
     else c->timing.clock.valid = 0;
     pt[0] = nvmtl_perf_now();
-    const int pro = nvmtl_prologue_on();
+    const int pro = flush_pending && nvmtl_prologue_on();
     const uint64_t sA = nvmtl_perf_now();
     const uint32_t wseq = nvmtl_keep_on() ? nvmtl_wit_record(c) : 0;
     VkResult result = pvkEndCommandBuffer(c->cb);
@@ -6215,7 +6220,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     pthread_mutex_lock(&nvmtl_submit_mutex);
     // Claim pending initialization in queue order in both modes. The recursive lock also
     // covers the standalone uploads when prologues are disabled.
-    if (nvmtl_pre_submit_hook) {
+    if (flush_pending && nvmtl_pre_submit_hook) {
         nvmtl_prologue *const up = g_pre_cur; g_pre_cur = pro ? pre : NULL;
         const int k0 = g_perf_kind; g_perf_kind |= 1; nvmtl_pre_submit_hook(); g_perf_kind = k0;
         g_pre_cur = up;
@@ -6913,15 +6918,12 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     const size_t bytes = (size_t)cols * rows * bpp;
     // Decide sync vs async. Async gives the upload its own staging buffer + command buffer so the submission
     // can be left in flight; sync keeps the shared per-thread staging buffer and waits (the default path).
-    nvmtl_up_state upst = { img->up_token };
-    uint64_t finish_first = 0;
-    const nvmtl_up_submit mode = nvmtl_up_before_upload(&upst, nvmtl_async_tex_upload(), &finish_first);
+    nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
+    const nvmtl_up_submit mode = nvmtl_up_before_upload(nvmtl_async_tex_upload(), !img->placed);
     nvmtl_asyncup *au = NULL;
     nvk_buffer *stageb, stage_sync;
     nvk_cmdbuf local_cb, *c;
     if (mode == NVMTL_UP_SUBMIT_ASYNC) {
-        // a prior async upload to THIS image must land before we overwrite the texture or its staging
-        if (finish_first) nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
         au = (nvmtl_asyncup *)calloc(1, sizeof *au);
         if (!au || nvmtl_vk_buffer_create(bytes, 1, &au->stage)) { free(au); au = NULL; }   // fall back to sync
     }
@@ -6942,7 +6944,7 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     if (au) {
         // submit without waiting; queue order + the SHADER_READ barrier above order the copy before any later
         // draw that samples this image, and the handle is finished before a readback, destroy or re-upload.
-        if (nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async")) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
+        if (nvmtl_submit_begin(c, &au->infl, "tex upload async", false)) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
         nvmtl_asyncup_store(img, (uint64_t)(uintptr_t)au);
         return 0;
     }
@@ -7010,7 +7012,7 @@ int nvmtl_vk_transfer_volume(nvk_queue *q, nvk_image *img, const void *src, void
     size_t last_row_end = (rows - 1) * row_pitch + row_size;
     if (depth > 1 && (image_pitch < last_row_end || image_pitch > (SIZE_MAX - last_row_end) / (depth - 1))) return -1;
 
-    if (src && nvmtl_async_tex_upload()) {
+    if (src && nvmtl_up_before_upload(nvmtl_async_tex_upload(), !img->placed) == NVMTL_UP_SUBMIT_ASYNC) {
         for (uint32_t i = 0; i < depth; ++i)
             if (nvmtl_vk_image_write_region_level_layer(q, img, (const uint8_t *)src + i * image_pitch,
                                                         row_pitch, x, y, w, h, level, z + i)) return -1;
