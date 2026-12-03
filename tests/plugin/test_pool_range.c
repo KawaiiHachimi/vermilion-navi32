@@ -121,6 +121,13 @@ int main(void)
     for (uint32_t i = 0; i < 5000; i++) pushed &= push_lease(&f, (nvmtl_held_range){ NULL, 0, 256, 100 }) == 0;   // reuses the drained head
     while (nvmtl_fifo_pop_ready(&f, 1000, &h)) got++;
     arm("everything comes back once the GPU is past the last seq, the list empties", pushed && got == 6000 && nvmtl_fifo_len(&f) == 0 && f.head == 0 && f.n == 0);
+    arm("a ready lease can bypass an empty queue", !nvmtl_fifo_must_defer(&f, 9, 9));
+    arm("unfinished work must enqueue", nvmtl_fifo_must_defer(&f, 9, 8));
+    push_lease(&f, (nvmtl_held_range){.off=256, .seq=9});
+    arm("new ready lease stays behind an older due release", nvmtl_fifo_must_defer(&f, 9, 9));
+    push_lease(&f, (nvmtl_held_range){.off=512, .seq=9});
+    arm("same-fence releases retire in order", nvmtl_fifo_pop_ready(&f, 9, &h) && h.off == 256 &&
+        nvmtl_fifo_pop_ready(&f, 9, &h) && h.off == 512 && !nvmtl_fifo_len(&f));
     free(f.q);
 
     // Maps on the XTX machine, 2026-11-25 17:12-17:13: ~65000 Managed buffers of 4..798 B, up to 7632 live at once,

@@ -8416,7 +8416,7 @@ static void pool_buffer_release(nvk_buffer *b)
     if (g_state != 1) { pthread_mutex_unlock(&g_pool_lock); return; } // retain uncertain VkBuffer and range
     const uint64_t sub = atomic_load(&g_gpu_sub_seq);
     const int priv = blk->kind == NVMTL_POOL_PRIVATE;   // read now: pool_put_locked may free the block
-    if (priv && atomic_load(&g_gpu_done_seq) < sub) {
+    if (priv && nvmtl_fifo_must_defer(&g_ppool_held, sub, atomic_load(&g_gpu_done_seq))) {
         // work submitted before this release may still read or write the range: it is reused after that work finished
         // The FIFO already has room for every live lease. Keep the Vulkan
         // object as well as its binding until the submission has completed.

@@ -157,4 +157,10 @@ static inline int nvmtl_fifo_pop_ready(nvmtl_range_fifo *f, uint64_t done, nvmtl
     return 1;
 }
 static inline uint32_t nvmtl_fifo_len(const nvmtl_range_fifo *f) { return f->n - f->head; }
+// A completed release may go directly back to the allocator only when it
+// cannot pass an older pending release. The caller holds the pool lock.
+static inline int nvmtl_fifo_must_defer(const nvmtl_range_fifo *f, uint64_t submitted, uint64_t completed)
+{
+    return f->head != f->n || submitted > completed;
+}
 #endif
