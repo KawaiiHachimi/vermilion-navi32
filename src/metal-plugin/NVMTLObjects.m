@@ -5469,6 +5469,8 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 #pragma mark - command buffer / queue
 #import "NVMTLEventSync.m"
 @implementation NVMTLCommandBuffer
+// Used by the per-process compute regression while its command buffer is still recording.
+- (NSUInteger)nvmtlRecordedDescriptorSetCount { return _c.nsets; }
 // Never a lock on the command buffer itself: apps may hold @synchronized(commandBuffer) around -waitUntilCompleted
 // (Unity 6 does), and this runs on the execution queue that completes it. Vampire Survivors hung on its first frame
 // (1.14.2-1.14.4, sample from a user: the execution queue in objc_sync_enter here, Unity's thread in waitUntilCompleted).

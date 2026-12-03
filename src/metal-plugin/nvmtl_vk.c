@@ -2244,6 +2244,20 @@ static int nvmtl_spirv_bmask(const void *p, size_t n, uint64_t out[4])
 }
 enum { NVMTL_SLOT_NONE = 0, NVMTL_SLOT_BUF, NVMTL_SLOT_TEX, NVMTL_SLOT_SAMP, NVMTL_SLOT_TEXBUF  };
 typedef struct { uint8_t kind; void *h; size_t off; size_t size; uint64_t address; } nvmtl_slot;
+enum { NVMTL_COMPUTE_SET_CACHE = 4, NVMTL_COMPUTE_SET_BINDINGS = 12 };
+typedef struct { void *handle; size_t offset; uint64_t kind; } nvmtl_compute_set_binding;
+typedef struct {
+    uint64_t mask[4], texel[4];
+    uint64_t storage_count;
+    nvmtl_compute_set_binding bindings[NVMTL_COMPUTE_SET_BINDINGS];
+} nvmtl_compute_set_key;
+typedef struct {
+    nvmtl_compute_set_key key;
+    VkDescriptorSet set;
+    void *address_page;
+    unsigned index;
+} nvmtl_compute_set_cache;
+static _Atomic uint64_t g_descriptor_view_epoch;
 #define NVMTL_EMB_KEYMAX 480
 static int nvmtl_dirty_only_on(void)
 {
@@ -2260,6 +2274,9 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint64_t emb_key[2][NVMTL_EMB_KEYMAX];
                  uint32_t lastdyn[2]; void *lasttab[2]; uint32_t lastdynb[2];
                  uint64_t lasttb[2][4];   /* the texel-buffer mask the last set was written with */
+                 nvmtl_compute_set_cache compute_sets[NVMTL_COMPUTE_SET_CACHE];
+                 unsigned compute_set_next;
+                 uint64_t view_epoch;
                  struct nvmtl_setkey { VkDescriptorSet set; unsigned idx; uint32_t n; uint32_t dyn; void *tab; uint64_t m[4], tb[4];
                                        uint16_t slot[NVMTL_SETKEY_SLOTS]; uint8_t kind[NVMTL_SETKEY_SLOTS]; void *h[NVMTL_SETKEY_SLOTS];
                                        size_t off[NVMTL_SETKEY_SLOTS]; } key[2][NVMTL_SETCACHE_N];
@@ -2708,7 +2725,11 @@ static void nvmtl_bl_forget(const void *view)
 }
 static PFN_vkDestroyImageView g_bl_real_destroy_view;
 static VKAPI_ATTR void VKAPI_CALL nvmtl_bl_destroy_view(VkDevice d, VkImageView v, const VkAllocationCallbacks *a)
-{ nvmtl_bl_forget((const void *)v); g_bl_real_destroy_view(d, v, a); }
+{
+    if (v) atomic_fetch_add_explicit(&g_descriptor_view_epoch, 1, memory_order_release);
+    nvmtl_bl_forget((const void *)v);
+    g_bl_real_destroy_view(d, v, a);
+}
 void nvmtl_bl_hook_destroy(void) { if (!g_bl_real_destroy_view && pvkDestroyImageView) { g_bl_real_destroy_view = pvkDestroyImageView; pvkDestroyImageView = nvmtl_bl_destroy_view; } }
 void nvmtl_vk_bindless_drop(uint32_t slot)
 {
@@ -3204,6 +3225,15 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     // descriptors are mutable). The last set can be bound again, or copied from, only by a pipeline that reads the same
     // bindings as texel buffers. WAS: any texel-buffer pipeline rebuilt its whole set for every draw (Sodium's terrain:
     // ~60k sets a second).
+    // RADV may recycle the numeric handle of a destroyed image view. Neither
+    // the last-set shortcut nor an older pattern can survive that boundary.
+    uint64_t epoch = atomic_load_explicit(&g_descriptor_view_epoch, memory_order_acquire);
+    if (t->view_epoch != epoch) {
+        memset(t->compute_sets, 0, sizeof t->compute_sets);
+        t->last[0] = t->last[1] = VK_NULL_HANDLE;
+        t->nkey[0] = t->nkey[1] = 0;
+        t->view_epoch = epoch;
+    }
     static const uint64_t notb[4] = { 0, 0, 0, 0 };
     const uint64_t *tb = p->tbany ? p->tbm[which] : notb;
     const int sametb = !memcmp(t->lasttb[which], tb, sizeof notb);
@@ -3232,12 +3262,12 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
         for (int k = 0; k < 4; k++) cg[k] = t->chg[which][k] & gm[k];
     }
     const int bufok = fg ? !(cg[0] | cg[1] | cg[2] | cg[3])
-                    : nvmtl_dynbuf() ? !(pm[0] & t->chg[which][0] & 0xffffffffull) : !(pm[0] & 0xffffffffull);
+                    : nvmtl_dynbuf() ? !(pm[0] & t->chg[which][0] & 0xffffffffull) : !(t->lastw[which][0] & t->chg[which][0] & 0xffffffffull);
     if (was && nvmtl_table_ubo() && hi <= t->last_hi[which] && bufok
         && (fg || (!(t->chg[which][0] >> 32) && !t->chg[which][1] && !t->chg[which][2] && !t->chg[which][3]))) {
         int covered = 1;
         for (int k = 0; k < 4; k++) if (pm[k] & ~t->lastw[which][k]) covered = 0;
-        const int table = NVMTL_E78_HAS(pm, NVMTL_ADDRESS_BINDING);
+        const int table = NVMTL_E78_HAS(t->lastw[which], NVMTL_ADDRESS_BINDING);
         const nvmtl_address_page *page = (const nvmtl_address_page *)c->address_pages;
         const int samePage = !table || (t->lasttab[which] && page && (c->address_count % NVMTL_TABLES_PER_PAGE) != 0
                                         && (void *)page->buffer.buf == t->lasttab[which]);
@@ -3259,7 +3289,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     if (nvmtl_setcache_on() && !p->stex_hi[which] && t->nkey[which]) {
         uint64_t match[4];
         const struct nvmtl_setkey *k = nvmtl_setcache_find(t, which, pm, tb, match);
-        const int table = k && NVMTL_E78_HAS(pm, NVMTL_ADDRESS_BINDING);
+        const int table = k && NVMTL_E78_HAS(match, NVMTL_ADDRESS_BINDING);
         const nvmtl_address_page *page = (const nvmtl_address_page *)c->address_pages;
         VkDescriptorBufferInfo ai;
         if (k && k->idx < c->nsets && (VkDescriptorSet)c->sets[k->idx].set == k->set
@@ -3287,15 +3317,34 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
         }
         for (int k = 0; k < 4; k++) cm[k] &= ~t->chg[which][k];
     }
-    VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL);
-    if (!s) return s;
-    t->last[which] = s; t->last_idx[which] = c->nsets - 1; t->last_hi[which] = hi; t->dirty[which] = 0;
+    // Dynamic storage-buffer offsets have their own per-stage state in this
+    // backend. The exact-pattern cache covers only static buffer descriptors.
+    nvmtl_compute_set_key key;
+    const int cacheable = which == 0 && p->mod && p->bmask_ok && !p->tbany && !live && !nvmtl_dynbuf() &&
+        (!NVMTL_E78_HAS(m, NVMTL_ADDRESS_BINDING) || nvmtl_table_ubo()) &&
+        nvmtl_compute_set_key_init(&key, t, hi, m, tb);
+    unsigned index;
+    VkDescriptorSet s = cacheable ? nvmtl_compute_set_take(c, t, &key, &index) : VK_NULL_HANDLE;
+    if (s) {
+        c->dynb_mask[which] = 0;
+        nvmtl_enc78_count(E78C_SETREUSE, 1);
+    } else {
+        s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL);
+        if (!s) return VK_NULL_HANDLE;
+        index = c->nsets - 1;
+        if (cacheable) {
+            nvmtl_compute_set_cache *entry = &t->compute_sets[t->compute_set_next++ % NVMTL_COMPUTE_SET_CACHE];
+            *entry = (nvmtl_compute_set_cache){key, s, c->tab_out[which], index};
+        }
+        if (nvmtl_setcache_on() && !hi)
+            nvmtl_setcache_note(t, which, s, index, m, tb, c->dyn_out[which], c->tab_out[which]);
+        nvmtl_enc78_count(E78C_SETNEW, 1);
+    }
+    t->last[which] = s; t->last_idx[which] = index; t->last_hi[which] = hi; t->dirty[which] = 0;
     memcpy(t->lasttb[which], tb, sizeof notb);
     t->lastdyn[which] = c->dyn_out[which]; t->lasttab[which] = c->tab_out[which]; t->lastdynb[which] = c->dynb_mask[which];
     memset(t->chg[which], 0, sizeof t->chg[which]);
     memcpy(t->lastw[which], m, sizeof m);
-    if (nvmtl_setcache_on() && !hi) nvmtl_setcache_note(t, which, s, c->nsets - 1, m, tb, c->dyn_out[which], c->tab_out[which]);
-    nvmtl_enc78_count(E78C_SETNEW, 1);
     return s;
 }
 

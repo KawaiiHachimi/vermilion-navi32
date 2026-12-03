@@ -63,3 +63,52 @@ static void nvmtl_setcache_note(nvmtl_bindtable *t, uint32_t which, VkDescriptor
             k->slot[k->n] = (uint16_t)i; k->kind[k->n] = sl->kind; k->h[k->n] = sl->h; k->off[k->n] = sl->off; k->n++;
         }
 }
+
+// A serial compute pass can return to a prior texture or buffer binding pattern.
+// The command buffer already owns the immutable sets until retirement. Record
+// only small patterns and keep the address table's dynamic offset out of the key.
+static int nvmtl_compute_set_key_init(nvmtl_compute_set_key *key, const nvmtl_bindtable *t, uint32_t hi,
+                                      const uint64_t mask[4], const uint64_t texel[4])
+{
+    if (hi > NVMTL_COMPUTE_SET_BINDINGS) return 0;
+    memset(key, 0, sizeof *key);
+    memcpy(key->mask, mask, sizeof key->mask);
+    memcpy(key->texel, texel, sizeof key->texel);
+    key->storage_count = hi;
+    unsigned n = 0;
+    for (unsigned word = 0; word < 4; word++) {
+        for (uint64_t bits = mask[word]; bits; bits &= bits - 1) {
+            const unsigned binding = word * 64 + (unsigned)__builtin_ctzll(bits);
+            if (binding >= NVMTL_ADDRESS_BINDING) break;
+            if (n == NVMTL_COMPUTE_SET_BINDINGS - hi) return 0;
+            const nvmtl_slot *slot = &t->s[0][binding];
+            key->bindings[n++] = (nvmtl_compute_set_binding){ slot->h, slot->off, slot->kind };
+        }
+    }
+    for (uint32_t j = 0; j < hi; j++) {
+        const nvmtl_slot *slot = &t->s[0][NVMTL_STEX_BASE + j];
+        key->bindings[n++] = (nvmtl_compute_set_binding){ slot->h, slot->off, slot->kind };
+    }
+    return 1;
+}
+static VkDescriptorSet nvmtl_compute_set_take(nvk_cmdbuf *c, const nvmtl_bindtable *t,
+                                             const nvmtl_compute_set_key *key, unsigned *index)
+{
+    const int table = NVMTL_E78_HAS(key->mask, NVMTL_ADDRESS_BINDING);
+    const nvmtl_address_page *page = c->address_pages;
+    if (table && (!page || c->address_count % NVMTL_TABLES_PER_PAGE == 0)) return VK_NULL_HANDLE;
+    void *address = table ? page->buffer.buf : NULL;
+    for (unsigned slot = 0; slot < NVMTL_COMPUTE_SET_CACHE; slot++) {
+        const nvmtl_compute_set_cache *entry = &t->compute_sets[slot];
+        if (!entry->set || entry->address_page != address || entry->index >= c->nsets ||
+            (VkDescriptorSet)c->sets[entry->index].set != entry->set || memcmp(&entry->key, key, sizeof *key))
+            continue;
+        VkDescriptorBufferInfo ai;
+        if (table && (nvmtl_address_snapshot(c, 0, &ai) || (void *)ai.buffer != address)) return VK_NULL_HANDLE;
+        c->dyn_out[0] = table ? (uint32_t)ai.offset : 0;
+        c->tab_out[0] = address;
+        *index = entry->index;
+        return entry->set;
+    }
+    return VK_NULL_HANDLE;
+}
