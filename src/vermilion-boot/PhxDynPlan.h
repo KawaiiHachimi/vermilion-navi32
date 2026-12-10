@@ -48,6 +48,7 @@ struct LinkCap {
     uint8_t  bpc;              // 8 or 10 (default 8 if unknown)
     uint64_t barLen;           // BAR0 aperture bytes (0 = unchecked)
     uint32_t fallbackMaxPclk;  // used when lanes/rateCode unknown (kHz)
+    bool     frl4k120;         // b180: the HDMI FRL 12G x4 4K120 timing may be listed although it is above fallbackMaxPclk
 };
 
 // A synthesized plan owns its step array, DAL clock floors, and label string so phxp0::Plan pointers remain valid.
@@ -59,6 +60,7 @@ struct DynPlan {
     Timing      timing;
     bool        isStatic;
     const phxp0::Plan *staticPlan;
+    bool        isFrl;     // b180: 3840x2160@120 over HDMI FRL: set through phxfrl (phx_pipe2.cpp p2FrlStart), not macSet
 };
 
 struct Catalog {
@@ -125,6 +127,11 @@ inline bool timingValid(const Timing &t) {
     return true;
 }
 
+// b180: the one timing the FRL path (PhxFrlStream.h, captured from Linux) can drive: 4400x2250 total, 1188 MHz.
+inline bool isFrl4k120(const Timing &t) {
+    return t.hActive == 3840 && t.vActive == 2160 && t.hTotal == 4400 && t.vTotal == 2250 && t.refreshHz == 120 && t.pclkKhz >= 1187000u && t.pclkKhz <= 1189000u;
+}
+
 // Choose the highest bpc (10 or 8) that fits `cap`'s DP link bandwidth, or 0 if even 8 bpc exceeds the link.
 inline uint8_t selectBpc(const Timing &t, const LinkCap &cap) {
     if (!timingValid(t)) return 0;
@@ -136,7 +143,7 @@ inline uint8_t selectBpc(const Timing &t, const LinkCap &cap) {
             if (chosen == 10 && modeRequiredKbps(t.pclkKhz, 8) <= linkKbps) chosen = 8;
             else return 0;
         }
-    } else if (cap.fallbackMaxPclk && t.pclkKhz > cap.fallbackMaxPclk) {
+    } else if (cap.fallbackMaxPclk && t.pclkKhz > cap.fallbackMaxPclk && !(cap.frl4k120 && isFrl4k120(t))) {
         return 0;
     }
     if (cap.barLen) {
@@ -719,6 +726,7 @@ inline unsigned buildCatalog(const uint8_t *edid, size_t edidLen, const LinkCap 
             cat->ptrs[cat->n] = sp;
             cat->n++;
         } else if (synthesize(t, modeBpc, &slot, digShift)) {
+            slot.isFrl = cap.frl4k120 && isFrl4k120(t);
             cat->ptrs[cat->n] = &slot.plan;
             cat->n++;
         } else {
@@ -781,6 +789,12 @@ inline unsigned toPublishedModes(const Catalog &cat, phxp0pub::Mode *out, unsign
         n++;
     }
     return n;
+}
+
+// b180: is this plan pointer the catalog's FRL 4K120 entry?
+inline bool isFrlPlan(const Catalog &cat, const phxp0::Plan *p) {
+    for (unsigned i = 0; i < cat.n; i++) if (cat.ptrs[i] == p && cat.entries[i].isFrl) return true;
+    return false;
 }
 
 // Resolve a target_hz key from phxPipe0SetMode against a Catalog:

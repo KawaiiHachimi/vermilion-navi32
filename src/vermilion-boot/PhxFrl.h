@@ -68,7 +68,7 @@ inline bool regWriteAllowed3(uint32_t r) { return regWriteAllowed(r) || streamRe
 // DAL messages of the Linux switch that set the display clocks: SetHardMinByFreq (9) DISPCLK 1228 / DPPCLK 1228 / DCFCLK 400 MHz,
 // SetMinDeepSleepDcfclk (13) 150 MHz.
 inline bool dalAllowed(uint32_t msg, uint32_t arg) {
-    return (msg == 9 && (arg == 0x804ccu || arg == 0x904ccu || arg == 0xb0190u)) || (msg == 13 && arg == 0x96u);
+    return (msg == 9 && (arg == 0x804ccu || arg == 0x904ccu || arg == 0xb0190u || arg == 0xc061cu)) || (msg == 13 && arg == 0x96u);
 }
 template <unsigned N> inline void applyW(const Ops &o, const W (&t)[N]) {
     for (const W &w : t) { if (w.us) o.delayUs(o.c, w.us); o.regWr(o.c, w.reg, w.val); }
@@ -123,7 +123,7 @@ inline void fail(const Ops &o, Result &r, int rc, const char *why) {
 }
 
 // mode 2. maxMs bounds the training loop (Linux: 220 ms, 320 ms at >= 16G).
-inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220, bool stream = false) {
+inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220, bool stream = false, bool plane = false) {
     if (!precheck(o, r)) return;
     const uint64_t t0 = o.nowUs(o.c);
     uint32_t cmd[16];
@@ -215,13 +215,14 @@ inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220, bool stream =
         r.step = sStream;
         applyW(o, kP5Strm);                       // stream encoder on
         applyW(o, kP6Otg);                        // DIG3 GC, DENTIST divider, ODM, test pattern, OPP
-        static const uint32_t dm[5][2] = {{9, 0x804cc}, {9, 0x904cc}, {9, 0xb0190}, {13, 0x96}, {9, 0x804cc}};
+        static const uint32_t dm[6][2] = {{9, 0xc061c}, {9, 0x804cc}, {9, 0x904cc}, {9, 0xb0190}, {13, 0x96}, {9, 0x804cc}};
         for (const auto &m : dm) {
             if (!dalAllowed(m[0], m[1]) || !o.dal || o.dal(o.c, m[0], m[1]) != 1) { r.dalFail = 1; break; }
         }
         if (!r.dalFail) { applyW(o, kP8Dccg); applyW(o, kP7Dent); applyW(o, kP9Vis); }       // final DENTIST divider, after the clock requests as in the capture
         o.delayUs(o.c, 20000);
         verify(o, r);
+        if (plane && !r.dalFail) { o.delayUs(o.c, 300000); o.regWr(o.c, 0x04d14, 0); o.delayUs(o.c, 50000); }   // b178: test pattern off, the macOS plane shows
     }
     o.scdcRd(o.c, kScdcFlags0, &r.flags0);
     o.scdcRd(o.c, kScdcCfg1, &r.cfg1);

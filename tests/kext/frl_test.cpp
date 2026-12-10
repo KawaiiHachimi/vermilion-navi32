@@ -51,8 +51,10 @@ int main() {
     { M m; init(m); m.mode = 4; Ops o{&m, rd, wr, rr, rw, dm, dl, nw}; Result r; realRun(o, r); CHECK(r.rc == kNoStart); }
     { M m; init(m); g3 = true; Ops o{&m, rd, wr, rr, rw, dm, dl, nw, dalf}; Result r; realRun(o, r, 220, true); g3 = false;
       printf("stream: rc=%d step=%d why=%s writes=%d dal=%d\n", r.rc, r.step, r.why, m.nwrites, m.dalN);
-      CHECK(r.rc == kPass); CHECK(m.badReg == 0); CHECK(m.dalN == 5); CHECK(!m.dalBad); CHECK(r.dalFail == 0);
+      CHECK(r.rc == kPass); CHECK(m.badReg == 0); CHECK(m.dalN == 6); CHECK(!m.dalBad); CHECK(r.dalFail == 0);
       CHECK(m.reg[0x05871] == 0x00030000); CHECK(m.reg[0x00124] == 0x0e190e0e); CHECK(m.reg[0x098d3] == 0x00001001); CHECK(m.reg[0x00141] == 0x46cf7100); }
+    { M m; init(m); g3 = true; Ops o{&m, rd, wr, rr, rw, dm, dl, nw, dalf}; Result r; realRun(o, r, 220, true, true); g3 = false;
+      CHECK(r.rc == kPass); CHECK(m.badReg == 0); CHECK(m.reg[0x04d14] == 0); }
     { uint32_t c[16]; build(c, kCmdEq, kTail[2]); CHECK(shapeOk(c)); c[5] = 1; CHECK(!shapeOk(c)); build(c, kCmdPhyOn, kTail[1]); c[2]++; CHECK(!shapeOk(c)); }
     printf(fails ? "FAILED %d\n" : "all passed\n", fails);
     return fails != 0;

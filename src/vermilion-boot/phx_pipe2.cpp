@@ -463,21 +463,17 @@ static void frlDelay(void *c, uint32_t us) { p2IoDelay(c, us); }
 static uint64_t frlNow(void *) { return p2NowUs(gPhx); }
 static char gFrlBuf[1600] = "never run";
 static int gFrlMode = 0;
-static int phxFrlSysctl SYSCTL_HANDLER_ARGS {
-    int v = gFrlMode;
-    const int err = sysctl_handle_int(oidp, &v, 0, req);
-    if (err || !req->newptr) return err;
-    if (proc_suser(req->p)) return EPERM;
-    if (v < 1 || v > 3) return EINVAL;
-    if (!p2Up()) return ENXIO;
-    if (!OSCompareAndSwap(0, 1, &gP2Busy)) return EBUSY;
-    if (!p2I2cLock(gPhx, 1)) { OSCompareAndSwap(1, 0, &gP2Busy); return EBUSY; }
+// b180: the whole run. holdBusy = the caller already owns gP2Busy (the macOS mode-switch path); returns the phxfrl rc, -1 = not run.
+int p2FrlStart(int v, bool holdBusy) {
+    if (!p2Up()) return -1;
+    if (!holdBusy && !OSCompareAndSwap(0, 1, &gP2Busy)) return -1;
+    if (!p2I2cLock(gPhx, 1)) { if (!holdBusy) OSCompareAndSwap(1, 0, &gP2Busy); return -1; }
     static FrlCtx x;
     x.e = p2Env();
     x.g = phxp2::I2cGate{&x.e, 0};
     x.io = phxddc::Io{&x.g, phxp2::i2cGateRd, phxp2::i2cGateWr, phxp2::i2cGateDelay};
     x.dmubRc = 0;
-    gFrlStream = (v == 3);
+    gFrlStream = (v == 3 || v == 4);
     const phxfrl::Ops o{&x, frlScdcRd, frlScdcWr, frlRegRd, frlRegWr, frlDmub, frlDelay, frlNow, frlDal};
     phxfrl::Result r;
     uint32_t ping[phxdmub::kCmdDw] = {0x0c000006u};
@@ -485,10 +481,10 @@ static int phxFrlSysctl SYSCTL_HANDLER_ARGS {
     const int pr = phxdmub::submit(x.e.io, gP2.dmub, x.e.vramBytes, ping, &w);   // firmware answers and the ring is idle
     if (pr != phxdmub::kOk) { r.rc = phxfrl::kRefused; r.why = "DMUB ping failed, nothing touched"; }
     else if (v == 1) phxfrl::dryRun(o, r);
-    else phxfrl::realRun(o, r, 220, v == 3);
+    else phxfrl::realRun(o, r, 220, v == 3 || v == 4, v == 4);
     gFrlStream = false;
     p2I2cLock(gPhx, 0);
-    OSCompareAndSwap(1, 0, &gP2Busy);
+    if (!holdBusy) OSCompareAndSwap(1, 0, &gP2Busy);
     gFrlMode = v;
     snprintf(gFrlBuf, sizeof gFrlBuf, "mode=%d rc=%d step=%d why=\"%s\" sink_ver=%u flags0=0x%02x cfg1=0x%02x update0=0x%02x ltp=0x%02x,0x%02x iters=%u flt_updates=%u frl_cfg=0x%08x ms=%u dmub_rc=%d ping_rc=%d gdmub_dead=%d dal_fail=%d err=%02x,%02x,%02x otg=0x%08x dig3=0x%08x",
              v, r.rc, r.step, r.why, r.sinkVer, r.flags0, r.cfg1, r.upd, r.ltp[0], r.ltp[1], r.iters, r.flt, r.cfg9965, r.elapsedMs,
@@ -500,6 +496,16 @@ static int phxFrlSysctl SYSCTL_HANDLER_ARGS {
             n += snprintf(gFrlBuf + n, sizeof gFrlBuf - n, " %05x:%08x>%08x", r.mmReg[i], r.mmWant[i], r.mmGot[i]);
     }
     IOLog("PhxBringup: debug.phxfrl=%d: %s\n", v, gFrlBuf);
+    return r.rc;
+}
+static int phxFrlSysctl SYSCTL_HANDLER_ARGS {
+    int v = gFrlMode;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (proc_suser(req->p)) return EPERM;
+    if (v < 1 || v > 4) return EINVAL;
+    if (!p2Up()) return ENXIO;
+    if (p2FrlStart(v, false) == -1) return EBUSY;
     return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, phxfrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxFrlSysctl, "I",

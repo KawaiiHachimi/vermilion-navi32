@@ -5,6 +5,10 @@ For every new kext build: bump `PHX_KEXT_BUILD` and add its line at the top of t
 refuses an unbumped build). The host test suites named below (pipe2_test, pipe0_test, ...) belong to the development
 tree and are not included here.
 
+- 180 (Navi 32 branch, untested on hardware): 3840x2160@120 (HDMI FRL 12G x4) is a real macOS mode: the EDID catalog lists it (debug.phxpipe0_frl, default 1) and picking it runs the captured FRL sequence with the test pattern off (phx_pipe0.cpp p0MacRun -> phx_pipe2.cpp p2FrlStart, the same code as debug.phxfrl=4; UCLK is pinned to 1218 MHz first). Needs the 4K60 desktop running first; one way: other modes are refused until a reboot.
+- 179 (Navi 32 branch, untested on hardware): the AVI infoframe of the 4K120 stream says full-range RGB (Q=2) instead of Linux's limited range (Q=1). Build 178 showed the macOS desktop, but over-saturated, which fits full-range pixels read as limited.
+- 178 (Navi 32 branch, untested on hardware): `debug.phxfrl=4` = mode 3, then after 300 ms the test pattern (DPG_CONTROL 0x4d14) is switched off so the plane macOS already programmed for 4K60 shows on the 4K120 stream. Tests whether that plane survives; underflow or garbage means the HUBP/DLG/watermark rebuild is next.
+- 177 (Navi 32 branch, untested on hardware): `debug.phxfrl=3` also asks the SMU for DTBCLK 1564 MHz (PPCLK 12 hard min) before the other clock requests; the DTBCLK DTO (297 MHz of a 1563.6 MHz reference) ran against an unrequested idle clock, which gave about 21 fps.
 - 176 (Navi 32 branch, untested on hardware): the test pattern of `debug.phxfrl=3` is light gray (DPG colours 0xb000) instead of Linux's video-black 0x1000, so a working 4K120 stream is visible.
 
 - 175 (Navi 32 branch, untested on hardware): `debug.phxfrl=3` also writes the DPPCLK/OTG pixel-rate DCCG registers Linux sets after the display-clock requests, re-writes two DIG3 bits whose first write did not hold in b174, and reads back every register it wrote: `debug.phxfrl_stat` lists the mismatches (register:wanted>read).

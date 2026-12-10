@@ -134,6 +134,10 @@ static constexpr unsigned kP0NPlansAll = sizeof kP0PlansAll / sizeof kP0PlansAll
 // b164: hybrid dynamic EDID catalog (static plans preferred when matched; arbitrary monitor EDID modes synthesized).
 static int gP0Dyn = 1;                  // debug.phxpipe0_dyn (default 1 on Navi 32; boot-arg phxpipe0_dyn=0 disables)
 static phxdyn::Catalog gP0Cat{};
+int p2FrlStart(int v, bool holdBusy);   // b180 (phx_pipe2.cpp): the HDMI FRL 12G x4 4K120 bring-up
+static int gP0Frl = 1;                  // b180 debug.phxpipe0_frl: list 3840x2160@120 (HDMI FRL) when the EDID has it; takes effect at the next publish
+static bool gP0FrlActive;               // b180: the output runs FRL 4K120; every other mode needs a reboot
+SYSCTL_INT(_debug, OID_AUTO, phxpipe0_frl, CTLFLAG_RW | CTLFLAG_LOCKED, &gP0Frl, 0, "b180 list the 4K120 FRL mode at the next publish (1 default)");
 static uint32_t gP0BootHeight = 1440;   // active height read from OTG0 at boot (preferred for bare-Hz lookups)
 static uint8_t  gP0LinkLanes = 0, gP0LinkRate = 0, gP0LinkBpc = 10;
 void p0SetDynBoot(int on) { gP0Dyn = on ? 1 : 0; }
@@ -248,6 +252,34 @@ static int p0MacRun(uint32_t targetHz, phxp0::MacOut *out, const char *who, int 
     const P0Fam f = p0Family(e);
     const phxp0::Plan &tg = p0Pick(e, f, targetHz);
 #endif
+#if PHX_PIPE_DIG == 4
+    if (gP0Cat.n && phxdyn::isFrlPlan(gP0Cat, &tg)) {
+        // b180: 3840x2160@120 over HDMI FRL: the captured sequence (PhxFrl.h), not macSet. One way: back to a TMDS mode needs a reboot.
+        *out = phxp0::MacOut{phxp0::kRefused, 0, -1, 0, 0, false};
+        if (gP0FrlActive) { strlcpy(gP0.why, "FRL 4K120 already running", sizeof gP0.why); out->res = phxp0::kSame; out->curHz = 120; return phxp0::kSame; }
+        if (!e.enable || gP0.dark || gP0.halted) { strlcpy(gP0.why, "pipe-0 engine off or latched", sizeof gP0.why); return phxp0::kRefused; }
+        if (p2IoRd(gPhx, 0x03AAAu) != 0x08700f00u) { strlcpy(gP0.why, "FRL 4K120 needs the 3840x2160 desktop running first (switch to 4K60, then 4K120)", sizeof gP0.why); return phxp0::kRefused; }
+        if (p0Smu(gPhx, 0x1b, (2u << 16) | 1218u) != 1u) { strlcpy(gP0.why, "UCLK pin refused", sizeof gP0.why); return phxp0::kRefused; }
+        const int fr = p2FrlStart(4, true);
+        if (fr == 0) {
+            gP0FrlActive = true;
+            gPhx->cursorReprogram();
+            out->res = phxp0::kDone; out->curHz = 120;
+            strlcpy(gP0.why, "FRL 12G x4 4K120 running", sizeof gP0.why);
+            IOLog("PhxBringup: pipe-0 %s to 4K120: FRL up\n", who);
+            return phxp0::kDone;
+        }
+        strlcpy(gP0.why, fr == 1 ? "FRL refused, nothing touched (see debug.phxfrl_stat)" : "FRL failed after the link was touched (see debug.phxfrl_stat); reboot", sizeof gP0.why);
+        out->res = fr == 1 ? phxp0::kRefused : phxp0::kDark;
+        IOLog("PhxBringup: pipe-0 %s to 4K120: FRL rc %d\n", who, fr);
+        return out->res;
+    }
+    if (gP0FrlActive) {
+        *out = phxp0::MacOut{phxp0::kRefused, 0, -1, 120, 0, false};
+        strlcpy(gP0.why, "FRL 4K120 running: other modes need a reboot", sizeof gP0.why);
+        return phxp0::kRefused;
+    }
+#endif
     if (replayDig >= 0) {
         const unsigned dig = static_cast<unsigned>(replayDig);
         const unsigned hpd = dig == 0 ? 3 : dig == 1 ? 2 : 4;
@@ -342,6 +374,7 @@ void p0PublishModes() {
     cap.rateCode = rateCode;
     cap.bpc = bpc;
     cap.barLen = gPhx->fbAperLength();
+    cap.frl4k120 = gP0Frl != 0;
     cap.fallbackMaxPclk = (hasLive && liveBoot.pclkKhz > 660000u) ? liveBoot.pclkKhz : 660000u;
 
     uint8_t edid[512] = {};
