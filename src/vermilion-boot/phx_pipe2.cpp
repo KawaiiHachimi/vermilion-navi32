@@ -461,7 +461,7 @@ static int frlDmub(void *c, const uint32_t *cmd) {
 }
 static void frlDelay(void *c, uint32_t us) { p2IoDelay(c, us); }
 static uint64_t frlNow(void *) { return p2NowUs(gPhx); }
-static char gFrlBuf[800] = "never run";
+static char gFrlBuf[1600] = "never run";
 static int gFrlMode = 0;
 static int phxFrlSysctl SYSCTL_HANDLER_ARGS {
     int v = gFrlMode;
@@ -493,6 +493,12 @@ static int phxFrlSysctl SYSCTL_HANDLER_ARGS {
     snprintf(gFrlBuf, sizeof gFrlBuf, "mode=%d rc=%d step=%d why=\"%s\" sink_ver=%u flags0=0x%02x cfg1=0x%02x update0=0x%02x ltp=0x%02x,0x%02x iters=%u flt_updates=%u frl_cfg=0x%08x ms=%u dmub_rc=%d ping_rc=%d gdmub_dead=%d dal_fail=%d err=%02x,%02x,%02x otg=0x%08x dig3=0x%08x",
              v, r.rc, r.step, r.why, r.sinkVer, r.flags0, r.cfg1, r.upd, r.ltp[0], r.ltp[1], r.iters, r.flt, r.cfg9965, r.elapsedMs,
              static_cast<int>(x.dmubRc), pr, gP2.dmub.dead, r.dalFail, r.err[0], r.err[1], r.err[2], r.otg, r.dig);
+    {
+        size_t n = strlen(gFrlBuf);
+        n += snprintf(gFrlBuf + n, sizeof gFrlBuf - n, " verified=%u mismatches=%u:", r.verified, r.mmN);
+        for (unsigned i = 0; i < r.mmN && i < 14 && n + 40 < sizeof gFrlBuf; i++)
+            n += snprintf(gFrlBuf + n, sizeof gFrlBuf - n, " %05x:%08x>%08x", r.mmReg[i], r.mmWant[i], r.mmGot[i]);
+    }
     IOLog("PhxBringup: debug.phxfrl=%d: %s\n", v, gFrlBuf);
     return 0;
 }

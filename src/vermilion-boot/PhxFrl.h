@@ -42,6 +42,8 @@ struct Result {
     int dalFail = 0;
     uint8_t err[3] = {0, 0, 0};
     uint32_t otg = 0, dig = 0;
+    unsigned verified = 0, mmN = 0;
+    uint32_t mmReg[14] = {}, mmWant[14] = {}, mmGot[14] = {};
 };
 
 // The exact DMUB commands (Linux capture, 4K120 SDR switch on this board). Rest of each 16-dword command is zero.
@@ -92,6 +94,28 @@ inline bool precheck(const Ops &o, Result &r) {
     return true;
 }
 
+// b175: after the run, read back every register of the tables and compare with the last value written to it.
+template <unsigned N> inline void lastOf(const W (&t)[N], uint32_t *regs, uint32_t *vals, unsigned &n) {
+    for (const W &w : t) {
+        unsigned i = 0;
+        while (i < n && regs[i] != w.reg) i++;
+        if (i == n) { if (n >= 160) continue; regs[n] = w.reg; n++; }
+        vals[i] = w.val;
+    }
+}
+inline void verify(const Ops &o, Result &r) {
+    uint32_t regs[160], vals[160];
+    unsigned n = 0;
+    lastOf(kP1Dig, regs, vals, n); lastOf(kP2Clk, regs, vals, n); lastOf(kP3Enc, regs, vals, n); lastOf(kP1b, regs, vals, n);
+    lastOf(kP4Dto, regs, vals, n); lastOf(kP5Strm, regs, vals, n); lastOf(kP6Otg, regs, vals, n); lastOf(kP8Dccg, regs, vals, n);
+    lastOf(kP7Dent, regs, vals, n); lastOf(kP9Vis, regs, vals, n);
+    r.verified = n;
+    for (unsigned i = 0; i < n; i++) {
+        const uint32_t got = o.regRd(o.c, regs[i]);
+        if (got != vals[i]) { if (r.mmN < 14) { r.mmReg[r.mmN] = regs[i]; r.mmWant[r.mmN] = vals[i]; r.mmGot[r.mmN] = got; } r.mmN++; }
+    }
+}
+
 inline void fail(const Ops &o, Result &r, int rc, const char *why) {
     r.rc = rc; r.why = why;
     o.scdcWr(o.c, kScdcCfg1, 0);                  // Linux: clear the link setting on a failed training
@@ -117,6 +141,7 @@ inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220, bool stream =
     r.step = sPhyOn;
     build(cmd, kCmdPhyOn, kTail[1]);
     if (o.dmub(o.c, cmd)) { r.rc = kDmubFail; r.why = "DMUB FRL transmitter enable"; return; }
+    if (stream) applyW(o, kP1b);                  // b175: DIG3 bits whose first write did not hold in build 174
     r.step = sHpo;   // Linux hpo_frl_link_enc3_setup_link_encoder
     upd(o, kRegClkCtl, 1u, 1u);
     upd(o, kRegFrlCfg, 1u, 1u);                   // 4 lanes
@@ -194,8 +219,9 @@ inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220, bool stream =
         for (const auto &m : dm) {
             if (!dalAllowed(m[0], m[1]) || !o.dal || o.dal(o.c, m[0], m[1]) != 1) { r.dalFail = 1; break; }
         }
-        if (!r.dalFail) applyW(o, kP7Dent);       // final DENTIST divider, after the clock requests as in the capture
+        if (!r.dalFail) { applyW(o, kP8Dccg); applyW(o, kP7Dent); applyW(o, kP9Vis); }       // final DENTIST divider, after the clock requests as in the capture
         o.delayUs(o.c, 20000);
+        verify(o, r);
     }
     o.scdcRd(o.c, kScdcFlags0, &r.flags0);
     o.scdcRd(o.c, kScdcCfg1, &r.cfg1);

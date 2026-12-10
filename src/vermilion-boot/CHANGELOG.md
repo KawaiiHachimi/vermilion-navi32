@@ -5,6 +5,10 @@ For every new kext build: bump `PHX_KEXT_BUILD` and add its line at the top of t
 refuses an unbumped build). The host test suites named below (pipe2_test, pipe0_test, ...) belong to the development
 tree and are not included here.
 
+- 176 (Navi 32 branch, untested on hardware): the test pattern of `debug.phxfrl=3` is light gray (DPG colours 0xb000) instead of Linux's video-black 0x1000, so a working 4K120 stream is visible.
+
+- 175 (Navi 32 branch, untested on hardware): `debug.phxfrl=3` also writes the DPPCLK/OTG pixel-rate DCCG registers Linux sets after the display-clock requests, re-writes two DIG3 bits whose first write did not hold in b174, and reads back every register it wrote: `debug.phxfrl_stat` lists the mismatches (register:wanted>read).
+
 - 174 (Navi 32 branch, untested on hardware): `debug.phxfrl=3` = build 173's link test plus the 4K120 clock and HDMI stream-encoder bring-up from the Linux capture (PhxFrlStream.h: DIG3, OTG pixel clock via DTO, OTG timing, HPO stream encoder, AVI infoframe, DENTIST divider; display clock requests through the DAL mailbox: DISPCLK/DPPCLK 1228 MHz, DCFCLK 400 MHz). The OTG shows the test pattern, not the desktop: the plane is not rebuilt yet. Audio, GPIO and plane/watermark registers are not written.
 
 - 173 (Navi 32 branch, untested on hardware): `debug.phxfrl` (root, off by default): 1 = dry run (checks and SCDC/register reads only), 2 = real link-only FRL 12Gx4 training following Linux (TMDS teardown, FRL PHY enable, HPO link encoder, SCDC training loop, FRL_START). No video stream: the screen goes black and a reboot restores 4K60. Result in `debug.phxfrl_stat`. DMUB limited to three exact captured shapes; register writes limited to 0x995b/0x995c/0x9965.
