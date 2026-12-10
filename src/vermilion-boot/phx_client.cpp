@@ -176,6 +176,7 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxpipe2_det);
         sysctl_register_oid(&sysctl__debug_phxscdc);   // b107 SCDC1
         sysctl_register_oid(&sysctl__debug_phxscdc_frl);   // b171
+        sysctl_register_oid(&sysctl__debug_phxregdump); sysctl_register_oid(&sysctl__debug_phxregdump_data);   // b172
         sysctl_register_oid(&sysctl__debug_phxdmub_restart); sysctl_register_oid(&sysctl__debug_phxdmub_restart_stat);   // b109
         sysctl_register_oid(&sysctl__debug_phxdmub_trace_pre);
         sysctl_register_oid(&sysctl__debug_phxscdc_fix); sysctl_register_oid(&sysctl__debug_phxscdc_fix_stat);

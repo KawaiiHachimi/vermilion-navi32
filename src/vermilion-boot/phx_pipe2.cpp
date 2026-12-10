@@ -346,6 +346,8 @@ static int phxPipe2DetSysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug, OID_AUTO, phxpipe2_det, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxPipe2DetSysctl, "I",
             "b91 9 = DET 9/9/0/0, the two-display split (root; HUBP2/3 clocks off); reads DET1's size");
 
+#include "PhxRegDump.h"   // b172
+
 // b107 SCDC1: the Acer's SCDC as the sink sees the link, read over DDC1
 // (the board's HDMI connector) with phxddc::scdcReadStatus: reads only (each transfer writes just the offset pointer), no
 // SCDC register written, under edidBusy like the EDID reads; never touches the plan engine (no gP2Busy). Root only.
@@ -401,6 +403,41 @@ static int phxScdcFrlSysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, phxscdc_frl, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxScdcFrlSysctl, "A",
             "b171 SCDC FRL registers of the HDMI sink on DDC1 (root, reads only): update, config, FRL rate, FLT_ready, status");
+
+// b172: debug.phxregdump (+ _data): the registers the Linux 4K60 -> 4K120 HDMI switch wrote (PhxRegDump.h), read here for a
+// comparison with what Linux ends up writing. Reads only, nothing is written. Root writes 0 (all) or a group number to
+// debug.phxregdump; debug.phxregdump_data returns "group n: 0xREG=0xVALUE ..." (0xffffffff = unreadable). Under gP2Busy.
+static char gRegDumpBuf[12288];
+static int gRegDumpRc = -1;
+static int phxRegDumpSysctl SYSCTL_HANDLER_ARGS {
+    int v = gRegDumpRc;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (proc_suser(req->p)) return EPERM;
+    if (v < 0 || static_cast<unsigned>(v) > phxregdump::kGroups) return EINVAL;
+    if (!gPhx || !gPhx->p2Ready()) return ENXIO;
+    if (!OSCompareAndSwap(0, 1, &gP2Busy)) return EBUSY;
+    const unsigned lo = v ? phxregdump::kGroupStart[v - 1] : 0u, hi = v ? phxregdump::kGroupStart[v] : phxregdump::kCount;
+    int n = snprintf(gRegDumpBuf, sizeof gRegDumpBuf, "group %d (%u regs):", v, hi - lo);
+    for (unsigned i = lo; i < hi && n > 0 && n < static_cast<int>(sizeof gRegDumpBuf) - 24; i++) {
+        const uint32_t r = phxregdump::kRegs[i];
+        n += snprintf(gRegDumpBuf + n, sizeof gRegDumpBuf - static_cast<size_t>(n), "%s0x%05x=0x%08x", (i - lo) % 6 ? " " : "\n", r, gPhx->p2Rd(r));
+    }
+    OSCompareAndSwap(1, 0, &gP2Busy);
+    gRegDumpRc = v;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxregdump, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxRegDumpSysctl, "I",
+            "b172 root writes 0 (all) or a group 1..N: read the registers of the Linux 4K120 HDMI switch (reads only)");
+static int phxRegDumpDataSysctl SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    size_t len = 0;
+    while (len < sizeof gRegDumpBuf - 1 && gRegDumpBuf[len]) len++;
+    return SYSCTL_OUT(req, gRegDumpBuf, len + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxregdump_data, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxRegDumpDataSysctl, "A",
+            "b172 the last debug.phxregdump result");
 
 static int phxPipe2StatSysctl SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;

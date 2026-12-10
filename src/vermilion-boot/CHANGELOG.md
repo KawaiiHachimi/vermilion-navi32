@@ -5,6 +5,8 @@ For every new kext build: bump `PHX_KEXT_BUILD` and add its line at the top of t
 refuses an unbumped build). The host test suites named below (pipe2_test, pipe0_test, ...) belong to the development
 tree and are not included here.
 
+- 172 (Navi 32 branch, unverified on hardware): read-only `debug.phxregdump` / `debug.phxregdump_data` read 466 display registers the Linux 4K60 -> 4K120 HDMI switch wrote, for comparison. Nothing is written.
+
 - 171 (Navi 32 branch, host-tested, unverified on hardware): read-only `debug.phxscdc_frl` reads the HDMI sink's SCDC FRL registers over DDC1 (Update_0, TMDS_Config, Config_0/1, Source_Test_Config, Status_Flags_0-2). No FRL training and no mode change.
 
 - 170 (Navi 32 branch): additive read-only QueryInfo for actual BO backing, physical pool headroom and mapped BAR size. Legacy BO domains, admission limits and QueryInfo are preserved.
