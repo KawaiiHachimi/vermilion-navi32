@@ -375,6 +375,33 @@ static int phxScdcSysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug, OID_AUTO, phxscdc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxScdcSysctl, "A",
             "b107 SCDC of the HDMI sink on DDC1 (root, reads only): version, TMDS_Config, scrambler, lock flags, error counters");
 
+// b171: the same, for the FRL registers (reads only, no SCDC register written). Root only.
+static int phxScdcFrlSysctl SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    if (proc_suser(req->p)) return EPERM;   // it drives the DC_I2C engine
+    if (!gPhx || !gPhx->p2Ready()) return ENXIO;
+    if (!p2I2cLock(gPhx, 1)) return EBUSY;
+    phxp2::Env e{};
+    e.io = {gPhx, p2IoRd, p2IoWr, p2IoMmRd, p2IoMmWr, p2IoDelay};
+    phxp2::I2cGate g{&e, 0};
+    const phxddc::Io io{&g, phxp2::i2cGateRd, phxp2::i2cGateWr, phxp2::i2cGateDelay};
+    phxddc::Diag d{};
+    phxddc::ScdcFrl s{};
+    const int rc = phxddc::scdcReadFrl(io, 0, &s, &d);
+    p2I2cLock(gPhx, 0);
+    char b[320];
+    int len = snprintf(b, sizeof b, "rc=%d sink_version=%u update0=0x%02x tmds_config=0x%02x scrambler=0x%02x config0=0x%02x config1=0x%02x frl_rate=%u ffe=%u test_config=0x%02x flags0=0x%02x flt_ready=%d flags1=0x%02x flags2=0x%02x status=0x%x step=0x%02x stray=%u",
+                       rc, s.sinkVersion, s.update0, s.tmdsConfig, s.scrambler, s.config0, s.config1, phxddc::scdcFrlRate(s),
+                       phxddc::scdcFfeLevels(s), s.testConfig, s.flags0, phxddc::scdcFltReady(s) ? 1 : 0, s.flags1, s.flags2,
+                       d.status, d.step, g.stray);
+    if (len < 0) len = 0;
+    if (len > static_cast<int>(sizeof b) - 1) len = sizeof b - 1;
+    return SYSCTL_OUT(req, b, static_cast<size_t>(len) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxscdc_frl, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxScdcFrlSysctl, "A",
+            "b171 SCDC FRL registers of the HDMI sink on DDC1 (root, reads only): update, config, FRL rate, FLT_ready, status");
+
 static int phxPipe2StatSysctl SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     if (req->newptr) return EPERM;

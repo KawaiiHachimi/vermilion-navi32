@@ -146,6 +146,7 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phxpipe2_phase);
         sysctl_unregister_oid(&sysctl__debug_phxpipe2_det);
         sysctl_unregister_oid(&sysctl__debug_phxscdc);   // b107
+        sysctl_unregister_oid(&sysctl__debug_phxscdc_frl);   // b171
         sysctl_unregister_oid(&sysctl__debug_phxdmub_restart); sysctl_unregister_oid(&sysctl__debug_phxdmub_restart_stat);   // b109
         sysctl_unregister_oid(&sysctl__debug_phxdmub_trace_pre);
         sysctl_unregister_oid(&sysctl__debug_phxscdc_fix); sysctl_unregister_oid(&sysctl__debug_phxscdc_fix_stat);
