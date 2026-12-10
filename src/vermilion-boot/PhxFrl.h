@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MIT
+// PhxFrl.h (b173): HDMI FRL link-only test for the Navi 32 HDMI port: tear down the TMDS link and train FRL 12G x4,
+// following Linux (link_hdmi_frl.c hdmi_frl_perform_link_training, dcn30_hpo_frl_link_encoder.c) and the sequence
+// captured from Linux on this board (DMUB words verbatim). NO video stream is set up: after a pass the TV shows nothing.
+// Kernel-free: the kext and the host test supply Ops. Off by default (debug.phxfrl, root).
+//   mode 1 = dry run: checks + reads only, nothing written, nothing torn down.
+//   mode 2 = real run. Past step 3 the picture is gone; a reboot restores 4K60.
+#pragma once
+#include <stdint.h>
+#include <string.h>
+#include "PhxFrlStream.h"
+
+namespace phxfrl {
+
+constexpr uint32_t kRegLinkCtl = 0x995b, kRegClkCtl = 0x995c, kRegFrlCfg = 0x9965;   // HDMI_LINK_ENC_CONTROL / CLK_CTRL / FRL_ENC_CONFIG
+constexpr uint8_t kScdcSinkVer = 0x01, kScdcSrcVer = 0x02, kScdcUpdate0 = 0x10, kScdcTmds = 0x20, kScdcCfg1 = 0x31,
+                  kScdcFlags0 = 0x40, kScdcLtp = 0x41;
+constexpr uint8_t kRate12G4 = 6, kFfe = 3, kCfg1Want = kRate12G4 | (kFfe << 4);   // 0x36 as Linux wrote
+
+enum Rc : int { kPass = 0, kRefused = 1, kScdcFail = 2, kDmubFail = 3, kTimeout = 4, kLowerRate = 5, kFfeRequest = 6, kNoStart = 7, kDryOk = 8 };
+enum Step : int { sNone, sPre, sSrcVer, sTmdsOff, sPhyOff, sPhyOn, sHpo, sFltReady, sEq, sRate, sTrain, sEnableOut, sStart, sDone, sStream };
+
+struct Ops {
+    void *c;
+    int (*scdcRd)(void *c, uint8_t off, uint8_t *v);           // 0 = ok
+    int (*scdcWr)(void *c, uint8_t off, uint8_t v);
+    uint32_t (*regRd)(void *c, uint32_t r);
+    void (*regWr)(void *c, uint32_t r, uint32_t v);            // the caller lets only the three HPO registers through
+    int (*dmub)(void *c, const uint32_t *cmd);                 // 16 dwords; 0 = ok (caller checks the shape with shapeOk)
+    void (*delayUs)(void *c, uint32_t us);
+    uint64_t (*nowUs)(void *c);
+    uint32_t (*dal)(void *c, uint32_t msg, uint32_t arg);       // b174: DAL -> PMFW mailbox, 1 = OK (null for modes 1/2)
+};
+
+struct Result {
+    int rc = kRefused, step = sNone;
+    const char *why = "";
+    uint8_t sinkVer = 0, flags0 = 0, cfg1 = 0, upd = 0, ltp[2] = {0, 0}, rcSub = 0;
+    unsigned iters = 0, flt = 0;
+    uint32_t cfg9965 = 0;
+    uint32_t elapsedMs = 0;
+    int dalFail = 0;
+    uint8_t err[3] = {0, 0, 0};
+    uint32_t otg = 0, dig = 0;
+};
+
+// The exact DMUB commands (Linux capture, 4K120 SDR switch on this board). Rest of each 16-dword command is zero.
+static const uint32_t kCmdPhyOff[3]   = {0x3c000180u, 0x00030003u, 0x00000000u};   // + dword3 0xf60c0001
+static const uint32_t kCmdPhyOn[3]    = {0x3c000180u, 0x04040103u, 0x0001046au};   // + dword3 0x00000001
+static const uint32_t kCmdEq[3]       = {0x3c000180u, 0x04000b03u, 0x00001a0au};   // + dword3 0xf60c0001
+static const uint32_t kTail[3]        = {0xf60c0001u, 0x00000001u, 0xf60c0001u};
+inline void build(uint32_t *out, const uint32_t *w3, uint32_t d3) {
+    for (unsigned i = 0; i < 16; i++) out[i] = 0;
+    for (unsigned i = 0; i < 3; i++) out[i] = w3[i];
+    out[3] = d3;
+}
+inline bool shapeOk(const uint32_t *c) {
+    uint32_t x[16];
+    const struct { const uint32_t *w; uint32_t d; } k[3] = {{kCmdPhyOff, kTail[0]}, {kCmdPhyOn, kTail[1]}, {kCmdEq, kTail[2]}};
+    for (const auto &e : k) { build(x, e.w, e.d); if (!memcmp(x, c, sizeof x)) return true; }
+    return false;
+}
+inline bool regWriteAllowed(uint32_t r) { return r == kRegLinkCtl || r == kRegClkCtl || r == kRegFrlCfg; }
+// b174 (mode 3): plus the registers of the generated tables.
+inline bool regWriteAllowed3(uint32_t r) { return regWriteAllowed(r) || streamRegAllowed(r); }
+// DAL messages of the Linux switch that set the display clocks: SetHardMinByFreq (9) DISPCLK 1228 / DPPCLK 1228 / DCFCLK 400 MHz,
+// SetMinDeepSleepDcfclk (13) 150 MHz.
+inline bool dalAllowed(uint32_t msg, uint32_t arg) {
+    return (msg == 9 && (arg == 0x804ccu || arg == 0x904ccu || arg == 0xb0190u)) || (msg == 13 && arg == 0x96u);
+}
+template <unsigned N> inline void applyW(const Ops &o, const W (&t)[N]) {
+    for (const W &w : t) { if (w.us) o.delayUs(o.c, w.us); o.regWr(o.c, w.reg, w.val); }
+}
+
+inline void upd(const Ops &o, uint32_t r, uint32_t mask, uint32_t val) { o.regWr(o.c, r, (o.regRd(o.c, r) & ~mask) | (val & mask)); }
+
+// Linux set_training_pattern: lane patterns are (request - 1); a value >= 8 leaves the lane alone.
+inline void setPatterns(const Ops &o, uint32_t p0, uint32_t p1, uint32_t p2, uint32_t p3) {
+    upd(o, kRegFrlCfg, 2u, 2u);
+    const uint32_t p[4] = {p0, p1, p2, p3};
+    for (unsigned i = 0; i < 4; i++) if (p[i] < 8) upd(o, kRegFrlCfg, 0xFu << (16 + 4 * i), p[i] << (16 + 4 * i));
+}
+
+// The checks both modes make (reads only). Returns true when the TV is in TMDS mode and ready for FLT.
+inline bool precheck(const Ops &o, Result &r) {
+    r.step = sPre;
+    if (o.scdcRd(o.c, kScdcSinkVer, &r.sinkVer) || o.scdcRd(o.c, kScdcFlags0, &r.flags0) || o.scdcRd(o.c, kScdcCfg1, &r.cfg1) ||
+        o.scdcRd(o.c, kScdcUpdate0, &r.upd)) { r.rc = kScdcFail; r.why = "SCDC read failed"; return false; }
+    if (r.sinkVer != 1) { r.rc = kRefused; r.why = "sink SCDC version is not 1"; return false; }
+    if (!(r.flags0 & 0x40)) { r.rc = kRefused; r.why = "sink FLT_ready not set"; return false; }
+    if (r.cfg1 & 0xF) { r.rc = kRefused; r.why = "sink already has an FRL rate set"; return false; }
+    return true;
+}
+
+inline void fail(const Ops &o, Result &r, int rc, const char *why) {
+    r.rc = rc; r.why = why;
+    o.scdcWr(o.c, kScdcCfg1, 0);                  // Linux: clear the link setting on a failed training
+    upd(o, kRegFrlCfg, 2u, 0);                    // no training pattern
+}
+
+// mode 2. maxMs bounds the training loop (Linux: 220 ms, 320 ms at >= 16G).
+inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220, bool stream = false) {
+    if (!precheck(o, r)) return;
+    const uint64_t t0 = o.nowUs(o.c);
+    uint32_t cmd[16];
+    r.step = sSrcVer;
+    if (o.scdcWr(o.c, kScdcSrcVer, 1)) { r.rc = kScdcFail; r.why = "write Source_Version"; return; }
+    r.step = sTmdsOff;
+    if (o.scdcWr(o.c, kScdcTmds, 0)) { r.rc = kScdcFail; r.why = "write TMDS_Config"; return; }
+    // ---- point of no return: the picture goes here ----
+    r.step = sPhyOff;
+    if (stream) applyW(o, kP1Dig);                // DIG3: HDMI packets off, FIFO, back-end select (as Linux, before the PHY switch)
+    build(cmd, kCmdPhyOff, kTail[0]);
+    if (o.dmub(o.c, cmd)) { r.rc = kDmubFail; r.why = "DMUB transmitter disable"; return; }
+    if (stream) applyW(o, kP2Clk);                // OTG down, pixel clock to the DTO, OTG timing, test pattern, OTG up
+    if (stream) applyW(o, kP3Enc);                // HDMI stream encoder format, AVI infoframe
+    r.step = sPhyOn;
+    build(cmd, kCmdPhyOn, kTail[1]);
+    if (o.dmub(o.c, cmd)) { r.rc = kDmubFail; r.why = "DMUB FRL transmitter enable"; return; }
+    r.step = sHpo;   // Linux hpo_frl_link_enc3_setup_link_encoder
+    upd(o, kRegClkCtl, 1u, 1u);
+    upd(o, kRegFrlCfg, 1u, 1u);                   // 4 lanes
+    upd(o, kRegLinkCtl, 0x11u, 0x10u);            // enable 0, soft reset 1
+    upd(o, kRegLinkCtl, 0x10u, 0u);
+    upd(o, kRegLinkCtl, 1u, 1u);                  // enable
+    r.step = sFltReady;   // as the Linux capture: version, FLT_ready, clear a pending update
+    uint8_t v = 0;
+    if (o.scdcRd(o.c, kScdcCfg1, &v) || o.scdcRd(o.c, kScdcSinkVer, &v)) { fail(o, r, kScdcFail, "SCDC read"); return; }
+    if (o.scdcWr(o.c, kScdcSrcVer, 1)) { fail(o, r, kScdcFail, "write Source_Version"); return; }
+    bool ready = false;
+    for (unsigned i = 0; i < 100 && !ready; i++) {
+        if (o.scdcRd(o.c, kScdcFlags0, &v)) { fail(o, r, kScdcFail, "read Status_Flags"); return; }
+        ready = (v & 0x40) != 0;
+        if (!ready) o.delayUs(o.c, 2000);
+    }
+    if (!ready) { fail(o, r, kTimeout, "FLT_ready dropped after the PHY switch"); return; }
+    if (o.scdcRd(o.c, kScdcUpdate0, &v)) { fail(o, r, kScdcFail, "read Update_0"); return; }
+    if (v & 0x20) o.scdcWr(o.c, kScdcUpdate0, 0x20);
+    r.step = sEq;
+    build(cmd, kCmdEq, kTail[2]);
+    if (o.dmub(o.c, cmd)) { fail(o, r, kDmubFail, "DMUB TX equalisation setting"); return; }
+    r.step = sRate;
+    if (o.scdcRd(o.c, 0x35, &v) || o.scdcWr(o.c, kScdcCfg1, kCfg1Want)) { fail(o, r, kScdcFail, "write Config_1"); return; }
+    // First request read (Linux reads Update_0 and the LTP request once before the loop, programs patterns, clears FLT_UPDATE)
+    r.step = sTrain;
+    uint8_t lt[2] = {0, 0}, ub = 0;
+    o.scdcRd(o.c, kScdcUpdate0, &ub);
+    if (o.scdcRd(o.c, kScdcLtp, &lt[0]) || o.scdcRd(o.c, kScdcLtp + 1, &lt[1])) { fail(o, r, kScdcFail, "read LTP requests"); return; }
+    uint32_t p[4] = {uint32_t(lt[0] & 15), uint32_t(lt[0] >> 4), uint32_t(lt[1] & 15), uint32_t(lt[1] >> 4)};
+    setPatterns(o, p[0] - 1, p[1] - 1, p[2] - 1, p[3] - 1);
+    if (ub & 0x20) o.scdcWr(o.c, kScdcUpdate0, 0x20);
+    const uint64_t tl = o.nowUs(o.c);
+    uint64_t polls = 0;
+    bool passed = false;
+    for (;;) {
+        const uint64_t el = o.nowUs(o.c) - tl;
+        if (el >= uint64_t(maxMs) * 1000) break;
+        if (el < polls * 2000) { o.delayUs(o.c, 100); continue; }
+        polls++;
+        r.iters++;
+        if (o.scdcRd(o.c, kScdcUpdate0, &ub)) { fail(o, r, kScdcFail, "read Update_0 in the loop"); return; }
+        r.upd = ub;
+        if (!(ub & 0x20)) continue;
+        r.flt++;
+        if (o.scdcRd(o.c, kScdcLtp, &lt[0]) || o.scdcRd(o.c, kScdcLtp + 1, &lt[1])) { fail(o, r, kScdcFail, "read LTP requests"); return; }
+        r.ltp[0] = lt[0]; r.ltp[1] = lt[1];
+        const uint32_t q[4] = {uint32_t(lt[0] & 15), uint32_t(lt[0] >> 4), uint32_t(lt[1] & 15), uint32_t(lt[1] >> 4)};
+        o.scdcWr(o.c, kScdcUpdate0, 0x20);
+        bool any3 = false, any0F = false, any0E = false, all0 = true;
+        for (unsigned i = 0; i < 4; i++) { any3 |= q[i] == 3; any0F |= q[i] == 0xF; any0E |= q[i] == 0xE; all0 &= q[i] == 0; }
+        if (any3) continue;                          // Linux: LTP3 is waited out
+        if (all0) { passed = true; break; }
+        if (any0F) { fail(o, r, kLowerRate, "sink asks for a lower FRL rate"); return; }
+        if (any0E) { fail(o, r, kFfeRequest, "sink asks for the next TX FFE level (not implemented in b173)"); return; }
+        setPatterns(o, q[0] - 1, q[1] - 1, q[2] - 1, q[3] - 1);
+    }
+    if (!passed) { fail(o, r, kTimeout, "no FLT_UPDATE resolution within the time limit"); return; }
+    r.step = sEnableOut;
+    if (stream) applyW(o, kP4Dto);                // DTBCLK DTO, pixel rate source
+    upd(o, kRegFrlCfg, 2u, 0);                       // Linux enable_output: training off, FRL packets on
+    r.step = sStart;
+    bool started = false;
+    for (unsigned i = 0; i < 100 && !started; i++) {
+        o.delayUs(o.c, 2000);
+        if (o.scdcRd(o.c, kScdcUpdate0, &ub)) break;
+        if (ub & 0x10) { o.scdcWr(o.c, kScdcUpdate0, 0x10); started = true; }
+        else if (ub & 0x20) { o.scdcWr(o.c, kScdcUpdate0, 0x20); break; }
+    }
+    if (stream && started) {
+        r.step = sStream;
+        applyW(o, kP5Strm);                       // stream encoder on
+        applyW(o, kP6Otg);                        // DIG3 GC, DENTIST divider, ODM, test pattern, OPP
+        static const uint32_t dm[5][2] = {{9, 0x804cc}, {9, 0x904cc}, {9, 0xb0190}, {13, 0x96}, {9, 0x804cc}};
+        for (const auto &m : dm) {
+            if (!dalAllowed(m[0], m[1]) || !o.dal || o.dal(o.c, m[0], m[1]) != 1) { r.dalFail = 1; break; }
+        }
+        if (!r.dalFail) applyW(o, kP7Dent);       // final DENTIST divider, after the clock requests as in the capture
+        o.delayUs(o.c, 20000);
+    }
+    o.scdcRd(o.c, kScdcFlags0, &r.flags0);
+    o.scdcRd(o.c, kScdcCfg1, &r.cfg1);
+    r.cfg9965 = o.regRd(o.c, kRegFrlCfg);
+    for (unsigned i = 0; i < 3; i++) o.scdcRd(o.c, 0x50 + 2 * i, &r.err[i]);
+    r.otg = o.regRd(o.c, 0x05001); r.dig = o.regRd(o.c, 0x05854);
+    r.elapsedMs = uint32_t((o.nowUs(o.c) - t0) / 1000);
+    r.step = sDone;
+    if (!started) { r.rc = kNoStart; r.why = "trained, but the sink never set FRL_START"; return; }
+    r.rc = kPass; r.why = "FRL link trained and started (no video stream)";
+}
+
+// mode 1: nothing written.
+inline void dryRun(const Ops &o, Result &r) {
+    if (!precheck(o, r)) return;
+    r.cfg9965 = o.regRd(o.c, kRegFrlCfg);
+    r.rc = kDryOk; r.why = "all checks passed; nothing was changed"; r.step = sDone;
+}
+
+}  // namespace phxfrl

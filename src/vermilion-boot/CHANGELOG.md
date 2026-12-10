@@ -5,6 +5,10 @@ For every new kext build: bump `PHX_KEXT_BUILD` and add its line at the top of t
 refuses an unbumped build). The host test suites named below (pipe2_test, pipe0_test, ...) belong to the development
 tree and are not included here.
 
+- 174 (Navi 32 branch, untested on hardware): `debug.phxfrl=3` = build 173's link test plus the 4K120 clock and HDMI stream-encoder bring-up from the Linux capture (PhxFrlStream.h: DIG3, OTG pixel clock via DTO, OTG timing, HPO stream encoder, AVI infoframe, DENTIST divider; display clock requests through the DAL mailbox: DISPCLK/DPPCLK 1228 MHz, DCFCLK 400 MHz). The OTG shows the test pattern, not the desktop: the plane is not rebuilt yet. Audio, GPIO and plane/watermark registers are not written.
+
+- 173 (Navi 32 branch, untested on hardware): `debug.phxfrl` (root, off by default): 1 = dry run (checks and SCDC/register reads only), 2 = real link-only FRL 12Gx4 training following Linux (TMDS teardown, FRL PHY enable, HPO link encoder, SCDC training loop, FRL_START). No video stream: the screen goes black and a reboot restores 4K60. Result in `debug.phxfrl_stat`. DMUB limited to three exact captured shapes; register writes limited to 0x995b/0x995c/0x9965.
+
 - 172 (Navi 32 branch, unverified on hardware): read-only `debug.phxregdump` / `debug.phxregdump_data` read 466 display registers the Linux 4K60 -> 4K120 HDMI switch wrote, for comparison. Nothing is written.
 
 - 171 (Navi 32 branch, host-tested, unverified on hardware): read-only `debug.phxscdc_frl` reads the HDMI sink's SCDC FRL registers over DDC1 (Update_0, TMDS_Config, Config_0/1, Source_Test_Config, Status_Flags_0-2). No FRL training and no mode change.

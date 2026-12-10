@@ -1,0 +1,457 @@
+diff --git a/src/vermilion-boot/CHANGELOG.md b/src/vermilion-boot/CHANGELOG.md
+index f0180a8..66d37e8 100644
+--- a/src/vermilion-boot/CHANGELOG.md
++++ b/src/vermilion-boot/CHANGELOG.md
+@@ -5,6 +5,8 @@ For every new kext build: bump `PHX_KEXT_BUILD` and add its line at the top of t
+ refuses an unbumped build). The host test suites named below (pipe2_test, pipe0_test, ...) belong to the development
+ tree and are not included here.
+ 
++- 174 (Navi 32 branch, untested on hardware): `debug.phxfrl=3` = build 173's link test plus the 4K120 clock and HDMI stream-encoder bring-up from the Linux capture (PhxFrlStream.h: DIG3, OTG pixel clock via DTO, OTG timing, HPO stream encoder, AVI infoframe, DENTIST divider; display clock requests through the DAL mailbox: DISPCLK/DPPCLK 1228 MHz, DCFCLK 400 MHz). The OTG shows the test pattern, not the desktop: the plane is not rebuilt yet. Audio, GPIO and plane/watermark registers are not written.
++
+ - 173 (Navi 32 branch, untested on hardware): `debug.phxfrl` (root, off by default): 1 = dry run (checks and SCDC/register reads only), 2 = real link-only FRL 12Gx4 training following Linux (TMDS teardown, FRL PHY enable, HPO link encoder, SCDC training loop, FRL_START). No video stream: the screen goes black and a reboot restores 4K60. Result in `debug.phxfrl_stat`. DMUB limited to three exact captured shapes; register writes limited to 0x995b/0x995c/0x9965.
+ 
+ - 172 (Navi 32 branch, unverified on hardware): read-only `debug.phxregdump` / `debug.phxregdump_data` read 466 display registers the Linux 4K60 -> 4K120 HDMI switch wrote, for comparison. Nothing is written.
+diff --git a/src/vermilion-boot/PhxBringup.cpp b/src/vermilion-boot/PhxBringup.cpp
+index fa86240..7f274cc 100644
+--- a/src/vermilion-boot/PhxBringup.cpp
++++ b/src/vermilion-boot/PhxBringup.cpp
+@@ -85,7 +85,7 @@ static bool p0OdmRoute(phx_pipe0_setmode *m, IOReturn *ret);   // b134, phx_p0od
+ static bool p0OdmKnows(uint32_t key);   // b138 (phx_p0odm.cpp): a key of the replay set
+ static void phxC3LatchPowerOn(uint32_t gpioA);   // b113, phx_pipe2.cpp: called by start() (debug.phxpoweron, gate G1)
+ 
+-#define PHX_KEXT_BUILD 173u  // bump for every kext build; what each build changed: CHANGELOG.md (newest first)
++#define PHX_KEXT_BUILD 174u  // bump for every kext build; what each build changed: CHANGELOG.md (newest first)
+ 
+ // The kext is ONE translation unit: the files below hold its code by function and are included here, in this
+ // order (the order is the original single-file order; moving code between them must keep it). build.sh compiles
+diff --git a/src/vermilion-boot/PhxFrl.h b/src/vermilion-boot/PhxFrl.h
+index 59abb46..a06198d 100644
+--- a/src/vermilion-boot/PhxFrl.h
++++ b/src/vermilion-boot/PhxFrl.h
+@@ -8,6 +8,7 @@
+ #pragma once
+ #include <stdint.h>
+ #include <string.h>
++#include "PhxFrlStream.h"
+ 
+ namespace phxfrl {
+ 
+@@ -17,7 +18,7 @@ constexpr uint8_t kScdcSinkVer = 0x01, kScdcSrcVer = 0x02, kScdcUpdate0 = 0x10,
+ constexpr uint8_t kRate12G4 = 6, kFfe = 3, kCfg1Want = kRate12G4 | (kFfe << 4);   // 0x36 as Linux wrote
+ 
+ enum Rc : int { kPass = 0, kRefused = 1, kScdcFail = 2, kDmubFail = 3, kTimeout = 4, kLowerRate = 5, kFfeRequest = 6, kNoStart = 7, kDryOk = 8 };
+-enum Step : int { sNone, sPre, sSrcVer, sTmdsOff, sPhyOff, sPhyOn, sHpo, sFltReady, sEq, sRate, sTrain, sEnableOut, sStart, sDone };
++enum Step : int { sNone, sPre, sSrcVer, sTmdsOff, sPhyOff, sPhyOn, sHpo, sFltReady, sEq, sRate, sTrain, sEnableOut, sStart, sDone, sStream };
+ 
+ struct Ops {
+     void *c;
+@@ -28,6 +29,7 @@ struct Ops {
+     int (*dmub)(void *c, const uint32_t *cmd);                 // 16 dwords; 0 = ok (caller checks the shape with shapeOk)
+     void (*delayUs)(void *c, uint32_t us);
+     uint64_t (*nowUs)(void *c);
++    uint32_t (*dal)(void *c, uint32_t msg, uint32_t arg);       // b174: DAL -> PMFW mailbox, 1 = OK (null for modes 1/2)
+ };
+ 
+ struct Result {
+@@ -37,6 +39,9 @@ struct Result {
+     unsigned iters = 0, flt = 0;
+     uint32_t cfg9965 = 0;
+     uint32_t elapsedMs = 0;
++    int dalFail = 0;
++    uint8_t err[3] = {0, 0, 0};
++    uint32_t otg = 0, dig = 0;
+ };
+ 
+ // The exact DMUB commands (Linux capture, 4K120 SDR switch on this board). Rest of each 16-dword command is zero.
+@@ -56,6 +61,16 @@ inline bool shapeOk(const uint32_t *c) {
+     return false;
+ }
+ inline bool regWriteAllowed(uint32_t r) { return r == kRegLinkCtl || r == kRegClkCtl || r == kRegFrlCfg; }
++// b174 (mode 3): plus the registers of the generated tables.
++inline bool regWriteAllowed3(uint32_t r) { return regWriteAllowed(r) || streamRegAllowed(r); }
++// DAL messages of the Linux switch that set the display clocks: SetHardMinByFreq (9) DISPCLK 1228 / DPPCLK 1228 / DCFCLK 400 MHz,
++// SetMinDeepSleepDcfclk (13) 150 MHz.
++inline bool dalAllowed(uint32_t msg, uint32_t arg) {
++    return (msg == 9 && (arg == 0x804ccu || arg == 0x904ccu || arg == 0xb0190u)) || (msg == 13 && arg == 0x96u);
++}
++template <unsigned N> inline void applyW(const Ops &o, const W (&t)[N]) {
++    for (const W &w : t) { if (w.us) o.delayUs(o.c, w.us); o.regWr(o.c, w.reg, w.val); }
++}
+ 
+ inline void upd(const Ops &o, uint32_t r, uint32_t mask, uint32_t val) { o.regWr(o.c, r, (o.regRd(o.c, r) & ~mask) | (val & mask)); }
+ 
+@@ -84,7 +99,7 @@ inline void fail(const Ops &o, Result &r, int rc, const char *why) {
+ }
+ 
+ // mode 2. maxMs bounds the training loop (Linux: 220 ms, 320 ms at >= 16G).
+-inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220) {
++inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220, bool stream = false) {
+     if (!precheck(o, r)) return;
+     const uint64_t t0 = o.nowUs(o.c);
+     uint32_t cmd[16];
+@@ -94,8 +109,11 @@ inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220) {
+     if (o.scdcWr(o.c, kScdcTmds, 0)) { r.rc = kScdcFail; r.why = "write TMDS_Config"; return; }
+     // ---- point of no return: the picture goes here ----
+     r.step = sPhyOff;
++    if (stream) applyW(o, kP1Dig);                // DIG3: HDMI packets off, FIFO, back-end select (as Linux, before the PHY switch)
+     build(cmd, kCmdPhyOff, kTail[0]);
+     if (o.dmub(o.c, cmd)) { r.rc = kDmubFail; r.why = "DMUB transmitter disable"; return; }
++    if (stream) applyW(o, kP2Clk);                // OTG down, pixel clock to the DTO, OTG timing, test pattern, OTG up
++    if (stream) applyW(o, kP3Enc);                // HDMI stream encoder format, AVI infoframe
+     r.step = sPhyOn;
+     build(cmd, kCmdPhyOn, kTail[1]);
+     if (o.dmub(o.c, cmd)) { r.rc = kDmubFail; r.why = "DMUB FRL transmitter enable"; return; }
+@@ -158,6 +176,7 @@ inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220) {
+     }
+     if (!passed) { fail(o, r, kTimeout, "no FLT_UPDATE resolution within the time limit"); return; }
+     r.step = sEnableOut;
++    if (stream) applyW(o, kP4Dto);                // DTBCLK DTO, pixel rate source
+     upd(o, kRegFrlCfg, 2u, 0);                       // Linux enable_output: training off, FRL packets on
+     r.step = sStart;
+     bool started = false;
+@@ -167,9 +186,22 @@ inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220) {
+         if (ub & 0x10) { o.scdcWr(o.c, kScdcUpdate0, 0x10); started = true; }
+         else if (ub & 0x20) { o.scdcWr(o.c, kScdcUpdate0, 0x20); break; }
+     }
++    if (stream && started) {
++        r.step = sStream;
++        applyW(o, kP5Strm);                       // stream encoder on
++        applyW(o, kP6Otg);                        // DIG3 GC, DENTIST divider, ODM, test pattern, OPP
++        static const uint32_t dm[5][2] = {{9, 0x804cc}, {9, 0x904cc}, {9, 0xb0190}, {13, 0x96}, {9, 0x804cc}};
++        for (const auto &m : dm) {
++            if (!dalAllowed(m[0], m[1]) || !o.dal || o.dal(o.c, m[0], m[1]) != 1) { r.dalFail = 1; break; }
++        }
++        if (!r.dalFail) applyW(o, kP7Dent);       // final DENTIST divider, after the clock requests as in the capture
++        o.delayUs(o.c, 20000);
++    }
+     o.scdcRd(o.c, kScdcFlags0, &r.flags0);
+     o.scdcRd(o.c, kScdcCfg1, &r.cfg1);
+     r.cfg9965 = o.regRd(o.c, kRegFrlCfg);
++    for (unsigned i = 0; i < 3; i++) o.scdcRd(o.c, 0x50 + 2 * i, &r.err[i]);
++    r.otg = o.regRd(o.c, 0x05001); r.dig = o.regRd(o.c, 0x05854);
+     r.elapsedMs = uint32_t((o.nowUs(o.c) - t0) / 1000);
+     r.step = sDone;
+     if (!started) { r.rc = kNoStart; r.why = "trained, but the sink never set FRL_START"; return; }
+diff --git a/src/vermilion-boot/PhxFrlStream.h b/src/vermilion-boot/PhxFrlStream.h
+new file mode 100644
+index 0000000..cb693cc
+--- /dev/null
++++ b/src/vermilion-boot/PhxFrlStream.h
+@@ -0,0 +1,217 @@
++// SPDX-License-Identifier: MIT
++// PhxFrlStream.h (b174, generated by gen_stream.py from the Linux 4K120 SDR switch capture on this board; do not edit).
++// Register writes in Linux order, grouped by where they fall around the FRL link training; us = pause before the write.
++// Audio, GPIO, DMUB mailbox, DCHUBBUB/HUBP watermark and plane registers are left out on purpose.
++#pragma once
++#include <stdint.h>
++namespace phxfrl {
++struct W { uint32_t reg, val, us; };
++static const W kP1Dig[] = {
++    {0x0585b, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL0
++    {0x0585f, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL1
++    {0x0585b, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL0
++    {0x05860, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL2
++    {0x0585b, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL0
++    {0x05861, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL3
++    {0x0585b, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL0
++    {0x05862, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL4
++    {0x0585c, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL6
++    {0x05863, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL7
++    {0x0585c, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL6
++    {0x05864, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL8
++    {0x0585c, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL6
++    {0x05865, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL9
++    {0x0585c, 0x00000000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL6
++    {0x05866, 0x00010000, 0},  // DIG3_HDMI_GENERIC_PACKET_CONTROL10
++    {0x05854, 0x00010019, 0},  // DIG3_HDMI_CONTROL
++    {0x05851, 0x2000001d, 0},  // DIG3_DIG_FIFO_CTRL0
++    {0x05871, 0x00030000, 0},  // DIG3_DIG_BE_CNTL
++};
++static const W kP2Clk[] = {
++    {0x00140, 0x000ec048, 0},  // OTG0_PIXEL_RATE_CNTL
++    {0x00103, 0x00000103, 1620},  // PHYPLLD_PIXCLK_RESYNC_CNTL
++    {0x04f8b, 0xffff0000, 0},  // ODM0_OPTC_DATA_SOURCE_SELECT
++    {0x04f90, 0x00000000, 0},  // ODM0_OPTC_MEMORY_CONFIG
++    {0x05001, 0x00010200, 0},  // OTG0_OTG_CONTROL
++    {0x039ee, 0x08c20006, 0},  // VTG0_CONTROL
++    {0x04f8a, 0x00003400, 2500},  // ODM0_OPTC_INPUT_GLOBAL_CONTROL
++    {0x05045, 0x00000100, 0},  // OTG0_OTG_CLOCK_CONTROL
++    {0x04f8f, 0x00000004, 0},  // ODM0_OPTC_INPUT_CLOCK_CONTROL
++    {0x04f8b, 0xfff00000, 0},  // ODM0_OPTC_DATA_SOURCE_SELECT
++    {0x04fee, 0x00030000, 0},  // OTG0_OTG_H_TIMING_CNTL
++    {0x04f90, 0x00000000, 0},  // ODM0_OPTC_MEMORY_CONFIG
++    {0x04ff3, 0x00020003, 0},  // OTG0_OTG_V_TOTAL_CONTROL
++    {0x04d01, 0x0000c900, 150},  // FMT0_FMT_BIT_DEPTH_CONTROL
++    {0x04d01, 0x00000000, 0},  // FMT0_FMT_BIT_DEPTH_CONTROL
++    {0x04d00, 0x01000000, 0},  // FMT0_FMT_CONTROL
++    {0x04d02, 0x00000000, 0},  // FMT0_FMT_DITHER_RAND_R_SEED
++    {0x04d03, 0x00000000, 0},  // FMT0_FMT_DITHER_RAND_G_SEED
++    {0x04d04, 0x00000000, 0},  // FMT0_FMT_DITHER_RAND_B_SEED
++    {0x04d01, 0x00000000, 0},  // FMT0_FMT_BIT_DEPTH_CONTROL
++    {0x04d05, 0x00000000, 0},  // FMT0_FMT_CLAMP_CNTL
++    {0x04d05, 0x00000001, 0},  // FMT0_FMT_CLAMP_CNTL
++    {0x04d00, 0x01000000, 0},  // FMT0_FMT_CONTROL
++    {0x04d00, 0x01000000, 0},  // FMT0_FMT_CONTROL
++    {0x04cff, 0x00000000, 0},  // FMT0_FMT_DYNAMIC_EXP_CNTL
++    {0x04cff, 0x00000001, 0},  // FMT0_FMT_DYNAMIC_EXP_CNTL
++    {0x04f8f, 0x00000003, 0},  // ODM0_OPTC_INPUT_CLOCK_CONTROL
++    {0x05045, 0x00000003, 0},  // OTG0_OTG_CLOCK_CONTROL
++    {0x00141, 0x46cf7100, 0},  // DP_DTO0_PHASE
++    {0x00142, 0x2ab77490, 0},  // DP_DTO0_MODULO
++    {0x00140, 0x0000e048, 0},  // OTG0_PIXEL_RATE_CNTL
++    {0x04fea, 0x0000112f, 0},  // OTG0_OTG_H_TOTAL
++    {0x04fec, 0x00580000, 0},  // OTG0_OTG_H_SYNC_A
++    {0x04feb, 0x01801080, 0},  // OTG0_OTG_H_BLANK_START_END
++    {0x04fed, 0x00000000, 0},  // OTG0_OTG_H_SYNC_A_CNTL
++    {0x04fef, 0x000008c9, 0},  // OTG0_OTG_V_TOTAL
++    {0x04ff1, 0x000008c9, 0},  // OTG0_OTG_V_TOTAL_MAX
++    {0x04ff0, 0x000008c9, 0},  // OTG0_OTG_V_TOTAL_MIN
++    {0x04ff7, 0x000a0000, 0},  // OTG0_OTG_V_SYNC_A
++    {0x04ff6, 0x005208c2, 0},  // OTG0_OTG_V_BLANK_START_END
++    {0x04ff8, 0x00000000, 0},  // OTG0_OTG_V_SYNC_A_CNTL
++    {0x039ee, 0x08c20006, 0},  // VTG0_CONTROL
++    {0x05001, 0x00000200, 0},  // OTG0_OTG_CONTROL
++    {0x05046, 0x00000059, 0},  // OTG0_OTG_VSTARTUP_PARAM
++    {0x05047, 0x00f6044c, 0},  // OTG0_OTG_VUPDATE_PARAM
++    {0x05048, 0x00000148, 0},  // OTG0_OTG_VREADY_PARAM
++    {0x039ee, 0x08c20006, 0},  // VTG0_CONTROL
++    {0x04f8c, 0x00000000, 0},  // ODM0_OPTC_DATA_FORMAT_CONTROL
++    {0x04fee, 0x00030000, 0},  // OTG0_OTG_H_TIMING_CNTL
++    {0x04fee, 0x00030100, 0},  // OTG0_OTG_H_TIMING_CNTL
++    {0x04d4c, 0x00000003, 0},  // OPP_PIPE0_OPP_PIPE_CONTROL
++    {0x04d09, 0x00000000, 0},  // FMT0_FMT_422_CONTROL
++    {0x04d16, 0x0f000870, 0},  // DPG0_DPG_DIMENSIONS
++    {0x04d1a, 0x00000000, 0},  // DPG0_DPG_OFFSET_SEGMENT
++    {0x04d19, 0x10001000, 0},  // DPG0_DPG_COLOUR_B_CB
++    {0x04d18, 0x10001000, 0},  // DPG0_DPG_COLOUR_G_Y
++    {0x04d17, 0x10001000, 0},  // DPG0_DPG_COLOUR_R_CR
++    {0x04d14, 0x00000041, 0},  // DPG0_DPG_CONTROL
++    {0x04d16, 0x0f000870, 0},  // DPG0_DPG_DIMENSIONS
++    {0x04f8b, 0xfff00000, 0},  // ODM0_OPTC_DATA_SOURCE_SELECT
++    {0x039ee, 0x88c20006, 0},  // VTG0_CONTROL
++    {0x05001, 0x00000201, 0},  // OTG0_OTG_CONTROL
++};
++static const W kP3Enc[] = {
++    {0x04ff3, 0x00020003, 0},  // OTG0_OTG_V_TOTAL_CONTROL
++    {0x05041, 0x00020000, 0},  // OTG0_OTG_STATIC_SCREEN_CONTROL
++    {0x05026, 0x00000000, 0},  // OTG0_OTG_VERTICAL_INTERRUPT2_POSITION
++    {0x04ff3, 0x00020003, 0},  // OTG0_OTG_V_TOTAL_CONTROL
++    {0x05041, 0x00020000, 0},  // OTG0_OTG_STATIC_SCREEN_CONTROL
++    {0x05001, 0x00110201, 0},  // OTG0_OTG_CONTROL
++    {0x098e0, 0x00000000, 0},  // HDMI_TB_ENC_PIXEL_FORMAT
++    {0x098d6, 0x00000000, 0},  // HDMI_STREAM_ENC_CLOCK_RAMP_ADJUSTER_FIFO_STATUS_CONTROL0
++    {0x098e0, 0x00000201, 0},  // HDMI_TB_ENC_PIXEL_FORMAT
++    {0x098e0, 0x00000201, 0},  // HDMI_TB_ENC_PIXEL_FORMAT
++    {0x098d6, 0x00000000, 0},  // HDMI_STREAM_ENC_CLOCK_RAMP_ADJUSTER_FIFO_STATUS_CONTROL0
++    {0x09900, 0x02300f00, 0},  // HDMI_TB_ENC_H_ACTIVE_BLANK
++    {0x09908, 0x00000101, 0},  // HDMI_TB_ENC_MODE
++    {0x098e1, 0x00000101, 0},  // HDMI_TB_ENC_PACKET_CONTROL
++    {0x09901, 0x00000000, 0},  // HDMI_TB_ENC_HC_ACTIVE_BLANK
++    {0x098e3, 0x00000003, 0},  // HDMI_TB_ENC_VBI_PACKET_CONTROL1
++    {0x098e3, 0x00000003, 0},  // HDMI_TB_ENC_VBI_PACKET_CONTROL1
++    {0x098e3, 0x00001003, 0},  // HDMI_TB_ENC_VBI_PACKET_CONTROL1
++    {0x098e3, 0x00021003, 0},  // HDMI_TB_ENC_VBI_PACKET_CONTROL1
++    {0x098e5, 0x00000004, 0},  // HDMI_TB_ENC_GC_CONTROL
++    {0x09935, 0x00000010, 0},  // VPG5_VPG_GENERIC_STATUS
++    {0x09931, 0x00000000, 0},  // VPG5_VPG_GENERIC_PACKET_ACCESS_CTRL
++    {0x09932, 0x000d0282, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x84281e1a, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x00000076, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x000008cb, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x00001131, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x00000000, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x00000000, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x00000000, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x00000000, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09934, 0x00000001, 0},  // VPG5_VPG_GSP_IMMEDIATE_UPDATE_CTRL
++    {0x098e6, 0x00000003, 0},  // HDMI_TB_ENC_GENERIC_PACKET_CONTROL0
++    {0x098e9, 0x00000002, 0},  // HDMI_TB_ENC_GENERIC_PACKET0_1_LINE
++    {0x098e6, 0x00000003, 0},  // HDMI_TB_ENC_GENERIC_PACKET_CONTROL0
++    {0x098e9, 0x00000002, 0},  // HDMI_TB_ENC_GENERIC_PACKET0_1_LINE
++    {0x098e6, 0x00000003, 0},  // HDMI_TB_ENC_GENERIC_PACKET_CONTROL0
++    {0x098ea, 0x00000000, 0},  // HDMI_TB_ENC_GENERIC_PACKET2_3_LINE
++    {0x098e6, 0x00000003, 0},  // HDMI_TB_ENC_GENERIC_PACKET_CONTROL0
++    {0x098ea, 0x00000000, 0},  // HDMI_TB_ENC_GENERIC_PACKET2_3_LINE
++};
++static const W kP4Dto[] = {
++    {0x034df, 0x5d333120, 0},  // DTBCLK_DTO0_MODULO
++    {0x034d8, 0x11b3dc40, 0},  // DTBCLK_DTO0_PHASE
++    {0x00140, 0x0000e048, 0},  // OTG0_PIXEL_RATE_CNTL
++    {0x00140, 0x0000e048, 0},  // OTG0_PIXEL_RATE_CNTL
++};
++static const W kP5Strm[] = {
++    {0x00128, 0x00000006, 0},  // DTBCLK_P_CNTL
++    {0x03519, 0x00000018, 0},  // HDMISTREAMCLK_CNTL
++    {0x098d3, 0x00001001, 0},  // HDMI_STREAM_ENC_CLOCK_CONTROL
++    {0x098df, 0x00000010, 0},  // HDMI_TB_ENC_CONTROL
++    {0x098df, 0x00000100, 0},  // HDMI_TB_ENC_CONTROL
++    {0x09903, 0x00000003, 0},  // HDMI_TB_ENC_CRC_CNTL
++    {0x098d8, 0x0000100e, 0},  // HDMI_STREAM_ENC_CLOCK_RAMP_ADJUSTER_FIFO_STATUS_CONTROL2
++    {0x098f1, 0x00001000, 0},  // HDMI_TB_ENC_DB_CONTROL
++    {0x098d5, 0x00000000, 0},  // HDMI_STREAM_ENC_INPUT_MUX_CONTROL
++    {0x09935, 0x00000010, 0},  // VPG5_VPG_GENERIC_STATUS
++    {0x09931, 0x00000000, 0},  // VPG5_VPG_GENERIC_PACKET_ACCESS_CTRL
++    {0x09932, 0x000d0282, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x84281e1a, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x00000076, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x000008cb, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x00001131, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x00000000, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x00000000, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x00000000, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09932, 0x00000000, 0},  // VPG5_VPG_GENERIC_PACKET_DATA
++    {0x09934, 0x00000001, 0},  // VPG5_VPG_GSP_IMMEDIATE_UPDATE_CTRL
++    {0x098e6, 0x00000003, 0},  // HDMI_TB_ENC_GENERIC_PACKET_CONTROL0
++    {0x098e9, 0x00000002, 0},  // HDMI_TB_ENC_GENERIC_PACKET0_1_LINE
++    {0x098e6, 0x00000003, 0},  // HDMI_TB_ENC_GENERIC_PACKET_CONTROL0
++    {0x098e9, 0x00000002, 0},  // HDMI_TB_ENC_GENERIC_PACKET0_1_LINE
++    {0x098e6, 0x00000003, 0},  // HDMI_TB_ENC_GENERIC_PACKET_CONTROL0
++    {0x098ea, 0x00000000, 0},  // HDMI_TB_ENC_GENERIC_PACKET2_3_LINE
++    {0x098e6, 0x00000003, 0},  // HDMI_TB_ENC_GENERIC_PACKET_CONTROL0
++    {0x098ea, 0x00000000, 0},  // HDMI_TB_ENC_GENERIC_PACKET2_3_LINE
++    {0x098e6, 0x00000003, 0},  // HDMI_TB_ENC_GENERIC_PACKET_CONTROL0
++    {0x098eb, 0x00000000, 0},  // HDMI_TB_ENC_GENERIC_PACKET4_5_LINE
++    {0x098e7, 0x00000000, 0},  // HDMI_TB_ENC_GENERIC_PACKET_CONTROL1
++    {0x098ee, 0x00000000, 0},  // HDMI_TB_ENC_GENERIC_PACKET10_11_LINE
++    {0x098e7, 0x00000000, 0},  // HDMI_TB_ENC_GENERIC_PACKET_CONTROL1
++    {0x098ef, 0x00000000, 0},  // HDMI_TB_ENC_GENERIC_PACKET12_13_LINE
++    {0x098d6, 0x00000000, 0},  // HDMI_STREAM_ENC_CLOCK_RAMP_ADJUSTER_FIFO_STATUS_CONTROL0
++    {0x098d6, 0x00000010, 0},  // HDMI_STREAM_ENC_CLOCK_RAMP_ADJUSTER_FIFO_STATUS_CONTROL0
++    {0x098d6, 0x00100000, 0},  // HDMI_STREAM_ENC_CLOCK_RAMP_ADJUSTER_FIFO_STATUS_CONTROL0
++    {0x098df, 0x00000001, 0},  // HDMI_TB_ENC_CONTROL
++    {0x098d6, 0x00000001, 0},  // HDMI_STREAM_ENC_CLOCK_RAMP_ADJUSTER_FIFO_STATUS_CONTROL0
++};
++static const W kP6Otg[] = {
++    {0x098e5, 0x00000004, 0},  // HDMI_TB_ENC_GC_CONTROL
++    {0x0585e, 0x00000004, 0},  // DIG3_HDMI_GC
++    {0x00124, 0x1c7f0e0e, 0},  // DENTIST_DISPCLK_CNTL
++    {0x05051, 0x00000000, 0},  // OTG0_OTG_GLOBAL_CONTROL2
++    {0x0504a, 0x00000001, 0},  // OTG0_OTG_MASTER_UPDATE_LOCK
++    {0x04f8b, 0xfff00000, 0},  // ODM0_OPTC_DATA_SOURCE_SELECT
++    {0x04fee, 0x00000100, 0},  // OTG0_OTG_H_TIMING_CNTL
++    {0x04f90, 0x00000000, 0},  // ODM0_OPTC_MEMORY_CONFIG
++    {0x04d16, 0x0f000870, 0},  // DPG0_DPG_DIMENSIONS
++    {0x04d1a, 0x00000000, 0},  // DPG0_DPG_OFFSET_SEGMENT
++    {0x04d19, 0x10001000, 0},  // DPG0_DPG_COLOUR_B_CB
++    {0x04d18, 0x10001000, 0},  // DPG0_DPG_COLOUR_G_Y
++    {0x04d17, 0x10001000, 0},  // DPG0_DPG_COLOUR_R_CR
++    {0x04d14, 0x00000041, 0},  // DPG0_DPG_CONTROL
++    {0x04d16, 0x0f000870, 0},  // DPG0_DPG_DIMENSIONS
++    {0x0504a, 0x00000000, 0},  // OTG0_OTG_MASTER_UPDATE_LOCK
++    {0x04d00, 0x00000000, 0},  // FMT0_FMT_CONTROL
++    {0x04d44, 0x00000000, 0},  // OPPBUF0_OPPBUF_CONTROL
++    {0x04d45, 0x00000000, 0},  // OPPBUF0_OPPBUF_3D_PARAMETERS_0
++    {0x05014, 0x00000000, 0},  // OTG0_OTG_STEREO_CONTROL
++    {0x05042, 0x00000000, 0},  // OTG0_OTG_3D_STRUCTURE_CONTROL
++    {0x04d00, 0x01000000, 0},  // FMT0_FMT_CONTROL
++    {0x04d44, 0x10000000, 0},  // OPPBUF0_OPPBUF_CONTROL
++    {0x04d45, 0x00000000, 0},  // OPPBUF0_OPPBUF_3D_PARAMETERS_0
++    {0x05014, 0x00000000, 0},  // OTG0_OTG_STEREO_CONTROL
++    {0x05042, 0x00000000, 0},  // OTG0_OTG_3D_STRUCTURE_CONTROL
++};
++static const W kP7Dent[] = {
++    {0x00124, 0x0e190e0e, 0},  // DENTIST_DISPCLK_CNTL
++};
++static const uint32_t kStreamRegs[] = {0x00103, 0x00124, 0x00128, 0x00140, 0x00141, 0x00142, 0x034d8, 0x034df, 0x03519, 0x039ee, 0x04cff, 0x04d00, 0x04d01, 0x04d02, 0x04d03, 0x04d04, 0x04d05, 0x04d09, 0x04d14, 0x04d16, 0x04d17, 0x04d18, 0x04d19, 0x04d1a, 0x04d44, 0x04d45, 0x04d4c, 0x04f8a, 0x04f8b, 0x04f8c, 0x04f8f, 0x04f90, 0x04fea, 0x04feb, 0x04fec, 0x04fed, 0x04fee, 0x04fef, 0x04ff0, 0x04ff1, 0x04ff3, 0x04ff6, 0x04ff7, 0x04ff8, 0x05001, 0x05014, 0x05026, 0x05041, 0x05042, 0x05045, 0x05046, 0x05047, 0x05048, 0x0504a, 0x05051, 0x05851, 0x05854, 0x0585b, 0x0585c, 0x0585e, 0x0585f, 0x05860, 0x05861, 0x05862, 0x05863, 0x05864, 0x05865, 0x05866, 0x05871, 0x098d3, 0x098d5, 0x098d6, 0x098d8, 0x098df, 0x098e0, 0x098e1, 0x098e3, 0x098e5, 0x098e6, 0x098e7, 0x098e9, 0x098ea, 0x098eb, 0x098ee, 0x098ef, 0x098f1, 0x09900, 0x09901, 0x09903, 0x09908, 0x09931, 0x09932, 0x09934, 0x09935};
++inline bool streamRegAllowed(uint32_t r) { for (uint32_t x : kStreamRegs) if (x == r) return true; return false; }
++}  // namespace phxfrl
+diff --git a/src/vermilion-boot/phx_pipe2.cpp b/src/vermilion-boot/phx_pipe2.cpp
+index cc38295..456aea7 100644
+--- a/src/vermilion-boot/phx_pipe2.cpp
++++ b/src/vermilion-boot/phx_pipe2.cpp
+@@ -448,7 +448,9 @@ struct FrlCtx { phxp2::Env e; phxp2::I2cGate g; phxddc::Io io; unsigned dmubRc;
+ static int frlScdcRd(void *c, uint8_t off, uint8_t *v) { FrlCtx *x = static_cast<FrlCtx *>(c); phxddc::Diag d{}; return phxddc::scdcRead(x->io, 0, off, v, &d); }
+ static int frlScdcWr(void *c, uint8_t off, uint8_t v) { FrlCtx *x = static_cast<FrlCtx *>(c); phxddc::Diag d{}; return phxddc::scdcWrite(x->io, 0, off, v, &d); }
+ static uint32_t frlRegRd(void *, uint32_t r) { return gPhx->p2Rd(r); }
+-static void frlRegWr(void *, uint32_t r, uint32_t v) { if (phxfrl::regWriteAllowed(r)) gPhx->p2Wr(r, v); }
++static bool gFrlStream;   // mode 3: the generated stream tables are writable too
++static void frlRegWr(void *, uint32_t r, uint32_t v) { if (gFrlStream ? phxfrl::regWriteAllowed3(r) : phxfrl::regWriteAllowed(r)) gPhx->p2Wr(r, v); }
++static uint32_t frlDal(void *, uint32_t msg, uint32_t arg) { return phxfrl::dalAllowed(msg, arg) ? p2Dal(gPhx, msg, arg) : 0u; }
+ static bool frlChk(const uint32_t *c, const void *, const char **why) { if (phxfrl::shapeOk(c)) return true; *why = "not one of the three FRL shapes"; return false; }
+ static int frlDmub(void *c, const uint32_t *cmd) {
+     FrlCtx *x = static_cast<FrlCtx *>(c);
+@@ -459,14 +461,14 @@ static int frlDmub(void *c, const uint32_t *cmd) {
+ }
+ static void frlDelay(void *c, uint32_t us) { p2IoDelay(c, us); }
+ static uint64_t frlNow(void *) { return p2NowUs(gPhx); }
+-static char gFrlBuf[640] = "never run";
++static char gFrlBuf[800] = "never run";
+ static int gFrlMode = 0;
+ static int phxFrlSysctl SYSCTL_HANDLER_ARGS {
+     int v = gFrlMode;
+     const int err = sysctl_handle_int(oidp, &v, 0, req);
+     if (err || !req->newptr) return err;
+     if (proc_suser(req->p)) return EPERM;
+-    if (v != 1 && v != 2) return EINVAL;
++    if (v < 1 || v > 3) return EINVAL;
+     if (!p2Up()) return ENXIO;
+     if (!OSCompareAndSwap(0, 1, &gP2Busy)) return EBUSY;
+     if (!p2I2cLock(gPhx, 1)) { OSCompareAndSwap(1, 0, &gP2Busy); return EBUSY; }
+@@ -475,25 +477,27 @@ static int phxFrlSysctl SYSCTL_HANDLER_ARGS {
+     x.g = phxp2::I2cGate{&x.e, 0};
+     x.io = phxddc::Io{&x.g, phxp2::i2cGateRd, phxp2::i2cGateWr, phxp2::i2cGateDelay};
+     x.dmubRc = 0;
+-    const phxfrl::Ops o{&x, frlScdcRd, frlScdcWr, frlRegRd, frlRegWr, frlDmub, frlDelay, frlNow};
++    gFrlStream = (v == 3);
++    const phxfrl::Ops o{&x, frlScdcRd, frlScdcWr, frlRegRd, frlRegWr, frlDmub, frlDelay, frlNow, frlDal};
+     phxfrl::Result r;
+     uint32_t ping[phxdmub::kCmdDw] = {0x0c000006u};
+     const char *w = nullptr;
+     const int pr = phxdmub::submit(x.e.io, gP2.dmub, x.e.vramBytes, ping, &w);   // firmware answers and the ring is idle
+     if (pr != phxdmub::kOk) { r.rc = phxfrl::kRefused; r.why = "DMUB ping failed, nothing touched"; }
+     else if (v == 1) phxfrl::dryRun(o, r);
+-    else phxfrl::realRun(o, r);
++    else phxfrl::realRun(o, r, 220, v == 3);
++    gFrlStream = false;
+     p2I2cLock(gPhx, 0);
+     OSCompareAndSwap(1, 0, &gP2Busy);
+     gFrlMode = v;
+-    snprintf(gFrlBuf, sizeof gFrlBuf, "mode=%d rc=%d step=%d why=\"%s\" sink_ver=%u flags0=0x%02x cfg1=0x%02x update0=0x%02x ltp=0x%02x,0x%02x iters=%u flt_updates=%u frl_cfg=0x%08x ms=%u dmub_rc=%d ping_rc=%d gdmub_dead=%d",
++    snprintf(gFrlBuf, sizeof gFrlBuf, "mode=%d rc=%d step=%d why=\"%s\" sink_ver=%u flags0=0x%02x cfg1=0x%02x update0=0x%02x ltp=0x%02x,0x%02x iters=%u flt_updates=%u frl_cfg=0x%08x ms=%u dmub_rc=%d ping_rc=%d gdmub_dead=%d dal_fail=%d err=%02x,%02x,%02x otg=0x%08x dig3=0x%08x",
+              v, r.rc, r.step, r.why, r.sinkVer, r.flags0, r.cfg1, r.upd, r.ltp[0], r.ltp[1], r.iters, r.flt, r.cfg9965, r.elapsedMs,
+-             static_cast<int>(x.dmubRc), pr, gP2.dmub.dead);
++             static_cast<int>(x.dmubRc), pr, gP2.dmub.dead, r.dalFail, r.err[0], r.err[1], r.err[2], r.otg, r.dig);
+     IOLog("PhxBringup: debug.phxfrl=%d: %s\n", v, gFrlBuf);
+     return 0;
+ }
+ SYSCTL_PROC(_debug, OID_AUTO, phxfrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxFrlSysctl, "I",
+-            "b173 root: 1 = FRL dry run (reads only), 2 = REAL link-only FRL 12Gx4 test (screen goes black; reboot restores)");
++            "b173/b174 root: 1 = FRL dry run (reads only), 2 = REAL link-only FRL 12Gx4 test, 3 = REAL link + clocks + stream encoder at 4K120 with the test pattern (screen goes black or gray; reboot restores)");
+ static int phxFrlStatSysctl SYSCTL_HANDLER_ARGS {
+     (void)oidp; (void)arg1; (void)arg2;
+     if (req->newptr) return EPERM;
+diff --git a/tests/kext/frl_test.cpp b/tests/kext/frl_test.cpp
+index b56c70b..903ac92 100644
+--- a/tests/kext/frl_test.cpp
++++ b/tests/kext/frl_test.cpp
+@@ -6,7 +6,7 @@ using namespace phxfrl;
+ struct M {
+     uint8_t scdc[256] = {}; uint32_t reg[0x10000] = {}; uint64_t now = 0; int dmubN = 0; bool dmubBad = false;
+     int mode = 0; // 0 pass, 1 lower rate, 2 never updates, 3 ffe, 4 no start
+-    int stage = 0; unsigned writes10 = 0; unsigned badReg = 0; bool writeBadScdc = false;
++    int nwrites = 0, dalN = 0; bool dalBad = false; int stage = 0; unsigned writes10 = 0; unsigned badReg = 0; bool writeBadScdc = false;
+ };
+ static int rd(void *c, uint8_t o, uint8_t *v) { M &m = *(M *)c; m.now += 400; *v = m.scdc[o]; return 0; }
+ static int wr(void *c, uint8_t o, uint8_t v) {
+@@ -18,7 +18,9 @@ static int wr(void *c, uint8_t o, uint8_t v) {
+     return 0;
+ }
+ static uint32_t rr(void *c, uint32_t r) { return ((M *)c)->reg[r]; }
+-static void rw(void *c, uint32_t r, uint32_t v) { M &m = *(M *)c; if (!regWriteAllowed(r)) m.badReg++; m.reg[r] = v; }
++static bool g3 = false;
++static void rw(void *c, uint32_t r, uint32_t v) { M &m = *(M *)c; if (!(g3 ? regWriteAllowed3(r) : regWriteAllowed(r))) m.badReg++; m.reg[r] = v; m.nwrites++; }
++static uint32_t dalf(void *c, uint32_t msg, uint32_t arg) { M &m = *(M *)c; m.dalN++; if (!dalAllowed(msg, arg)) m.dalBad = true; return 1; }
+ static int dm(void *c, const uint32_t *cmd) { M &m = *(M *)c; if (!shapeOk(cmd)) m.dmubBad = true; m.dmubN++; return 0; }
+ static void dl(void *c, uint32_t us) { ((M *)c)->now += us; 
+     M &m = *(M *)c;
+@@ -47,6 +49,10 @@ int main() {
+       CHECK(r.rc == kTimeout); CHECK(m.scdc[0x31] == 0); }
+     { M m; init(m); m.mode = 3; Ops o{&m, rd, wr, rr, rw, dm, dl, nw}; Result r; realRun(o, r); CHECK(r.rc == kFfeRequest); CHECK(m.scdc[0x31] == 0); }
+     { M m; init(m); m.mode = 4; Ops o{&m, rd, wr, rr, rw, dm, dl, nw}; Result r; realRun(o, r); CHECK(r.rc == kNoStart); }
++    { M m; init(m); g3 = true; Ops o{&m, rd, wr, rr, rw, dm, dl, nw, dalf}; Result r; realRun(o, r, 220, true); g3 = false;
++      printf("stream: rc=%d step=%d why=%s writes=%d dal=%d\n", r.rc, r.step, r.why, m.nwrites, m.dalN);
++      CHECK(r.rc == kPass); CHECK(m.badReg == 0); CHECK(m.dalN == 5); CHECK(!m.dalBad); CHECK(r.dalFail == 0);
++      CHECK(m.reg[0x05871] == 0x00030000); CHECK(m.reg[0x00124] == 0x0e190e0e); CHECK(m.reg[0x098d3] == 0x00001001); CHECK(m.reg[0x00141] == 0x46cf7100); }
+     { uint32_t c[16]; build(c, kCmdEq, kTail[2]); CHECK(shapeOk(c)); c[5] = 1; CHECK(!shapeOk(c)); build(c, kCmdPhyOn, kTail[1]); c[2]++; CHECK(!shapeOk(c)); }
+     printf(fails ? "FAILED %d\n" : "all passed\n", fails);
+     return fails != 0;
