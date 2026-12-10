@@ -38,6 +38,7 @@ static IOReturn phxPipe0ReplayModeFn(phx_pipe0_setmode *m, const uint32_t *dig);
 #endif
 // phx_p0odm.cpp, for PhxAccel head 0 after a landed switch; param1 = uint32_t *io for both
 static IOReturn phxScanFmtFn(uint32_t *io);   // b149: out HUBP0's scan-out format now (8 ARGB8888, 10 ARGB2101010 in HDR)
+static IOReturn phxVrrKickFn();               // b187: PhxAccel's CPU copy finished a frame: the VRR trigger ends the stretched frame
 static IOReturn phxVrrSetFn(uint32_t *io);    // b144: in bit 0 Variable / fixed, bits 8-15 the floor in Hz; out 1 = range on
 IOReturn PhxBringup::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
                                           void *param3, void *param4) {
@@ -53,6 +54,8 @@ IOReturn PhxBringup::callPlatformFunction(const OSSymbol *functionName, bool wai
 #endif
     if (functionName && functionName->isEqualTo("phxScanFmt"))
         return phxScanFmtFn(static_cast<uint32_t *>(param1));
+    if (functionName && functionName->isEqualTo("phxVrrKick"))
+        return phxVrrKickFn();
     if (functionName && functionName->isEqualTo("phxVrrSet"))
         return phxVrrSetFn(static_cast<uint32_t *>(param1));
     if (functionName && functionName->isEqualTo("phxCursorImage"))

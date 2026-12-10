@@ -362,6 +362,7 @@ class PhxAMDFB : public IOFramebuffer {
     // follow the lit mode once PhxBringup resizes the scan-out (head 0 with phx-p0-keys), else they stay these
     uint32_t fBootW = 0, fBootH = 0, fBootRowBytes = 0;
     uint32_t fVrrMinHz = 0;   // Adaptive Sync: Variable's floor while it is offered (phxhead::vrrFloor; 0 = not offered)
+    IOService *fKickSvc = nullptr;   // b187: PhxBringup, for "phxVrrKick" (retained once)
     bool fVrrFloorFn = false; // PhxBringup b146+: "phxVrrSet" takes the floor
     uint32_t fVrrSaid = 0;    // Adaptive Sync: mode ids whose extension was logged (bit per id)
     bool fHdrOk = false;      // HDR: the twins are listed (the monitor, gPhxHdr, PhxBringup b145+); set with the mode list
@@ -1394,6 +1395,15 @@ public:
             return flipBack(r);
         }
         if (fn && fn->isEqualTo(PHX_FB_FN_FLIP_COMMIT)) return flipCommit();
+        if (fn && fn->isEqualTo("phxVrrKick")) {   // b187: the CPU copy finished a frame: PhxBringup's VRR trigger (HDMI VRR at 4K120)
+            if (fHead != 0 || !fVrrFloorFn) return kIOReturnSuccess;
+            if (!fKickSvc) fKickSvc = copyBringup("phx-vrr-fn");   // kept: one lookup, not one per frame
+            if (!fKickSvc) return kIOReturnNotReady;
+            static const OSSymbol *ks;   // no initializer: the kernel has no guard variables
+            if (!ks) ks = OSSymbol::withCStringNoCopy("phxVrrKick");
+            if (!ks) return kIOReturnNoMemory;
+            return fKickSvc->callPlatformFunction(ks, false, nullptr, nullptr, nullptr, nullptr);
+        }
         if (fn && fn->isEqualTo(PHX_FB_FN_SCAN_FOREIGN)) return scanForeign() ? kIOReturnSuccess : kIOReturnNotFound;
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_ALLOC)) return vramAlloc((NVRMVramRequest *)p1);
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_FREE)) return vramFree((NVRMVramRequest *)p1);

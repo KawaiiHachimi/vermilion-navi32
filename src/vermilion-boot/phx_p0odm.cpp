@@ -137,9 +137,11 @@ static void dbufLinuxLocked(const phxp2::Env &e) {
         gDbufSets++;
     }
 }
+static bool gVrrFrl = false;   // b186: the range runs on the FRL 4K120 stream (HDMI VRR: V_TOTAL range + the VTEM packet)
 static void vrrOffLocked(const phxp2::Env &e) {
     if (!gVrrOn) return;
     gVrrOn = 0;   // first: no flip writes a window or a trigger from here (scanPresent runs under the same scanLock)
+    if (gVrrFrl) { p2VtemSend(false, 120, 8); gVrrFrl = false; }   // b186: HDMI: the sink leaves VRR first
     bool timedOut = false;
     gVrrOffWaitUs = phxodm::vrrWriteOff(e, gVrrBoot, gDbufLinux ? phxodm::kDbufDrrFrameStart : gDbufSaved ? gDbufGop : gVrrBootDbuf, &timedOut);   // latched at a frame start, then the boot mode (b155: Linux's 2 while debug.phxp0odm_dbuf)
     if (gVrrOffWaitUs > gVrrOffWaitMaxUs) gVrrOffWaitMaxUs = gVrrOffWaitUs;
@@ -149,7 +151,14 @@ static void vrrOffLocked(const phxp2::Env &e) {
 }
 static int vrrOnLocked(const phxp2::Env &e) {
     const phxodm::Mode *m = phxodm::curMode(gOdm, kOdmSet);
-    if (!m || m->h != 1440) { gVrrWhy = "not on a 1440p mode the replay engine lit (pick one in System Settings first)"; return EINVAL; }
+    phxodm::Mode frlMode{};
+    const bool frl = gP0FrlActive;   // b186: the macOS 4K120 mode over FRL
+    if (frl) {
+        frlMode.h = 2160; frlMode.hz = 120; frlMode.vTotal = 2249; frlMode.hTotal = 4399; frlMode.w = 3840;
+        m = &frlMode;
+        if (phxp2::rd(e, phxodm::kOtg0V) != frlMode.vTotal) { gVrrWhy = "FRL: OTG0 V_TOTAL is not 4K120's"; return EINVAL; }
+    }
+    if (!m || (!frl && m->h != 1440)) { gVrrWhy = "not on a 1440p mode the replay engine lit (pick one in System Settings first)"; return EINVAL; }
     if (phxp2::rd(e, phxodm::kOtg0V) != m->vTotal) { gVrrWhy = "OTG0 V_TOTAL is not the mode's"; return EINVAL; }
     const uint32_t ctl = phxp2::rd(e, phxodm::kOtg0VCtl);
     phxodm::VrrRegs v{};
@@ -158,7 +167,9 @@ static int vrrOnLocked(const phxp2::Env &e) {
     uint32_t dbufBefore = 0;
     phxodm::vrrWriteOn(e, v, &dbufBefore);   // Linux's DRR double buffer mode first, then MAX, MIN, the CONTROL fields
     if (!gVrrOn) gVrrBootDbuf = dbufBefore;
-    gVrrSet = v; gVrrOn = 1; gVrrOns++; gVrrWhy = "on";
+    if (frl && p2VtemSend(true, 120, 8) != 0) gVrrWhy = "FRL: VTEM not sent";
+    gVrrFrl = frl;
+    gVrrSet = v; gVrrOn = 1; gVrrOns++; gVrrWhy = frl ? "on (HDMI: range + VTEM)" : "on";
     gVrrRampVMin = v.vmin; gVrrRampVMax = v.vmax; gVrrRampHz = m->hz;   // the ramp starts from the full range
     gVrrRampLo = v.vmin; gVrrRampHi = v.vmax; gVrrRampPrimed = false;
     return 0;
@@ -199,6 +210,15 @@ static IOReturn phxVrrSetFn(uint32_t *io) {
     return kIOReturnSuccess;
 }
 
+// b187 "phxVrrKick": the accel's CPU copy (the 4K120 desktop is not GPU present) finished a frame. With the range on, OTG0's manual trigger
+// (Linux's per-flip trigger) ends the stretched frame at once, so the frame shows when it is drawn and the rate follows the content.
+// No locks: one register write, called per frame; the range code is not interrupted by it (it writes with the DRR double buffer on).
+static IOReturn phxVrrKickFn() {
+    if (!gVrrOn || !gVrrFrl || !gPhx) return kIOReturnSuccess;
+    gPhx->p2Wr(0x04FFAu, 1u);   // OTG0_OTG_TRIGA_MANUAL_TRIG
+    OSIncrementAtomic64(&gVrrTrigs);
+    return kIOReturnSuccess;
+}
 // "phxScanFmt": HUBP0's scan-out format now (8 ARGB8888; 10 ARGB2101010 after an HDR plan), for PhxAMDFB's CPU copy
 static IOReturn phxScanFmtFn(uint32_t *io) {
     if (!io) return kIOReturnBadArgument;

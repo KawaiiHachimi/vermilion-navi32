@@ -499,6 +499,21 @@ int p2FrlStart(int v, bool holdBusy) {
     IOLog("PhxBringup: debug.phxfrl=%d: %s\n", v, gFrlBuf);
     return r.rc;
 }
+// b186: the HDMI VRR packet (VTEM) on the running FRL stream; register writes only, no I2C, so the VRR range code can call it under
+// gP2Busy and scanLock. Returns 0 when sent.
+static uint32_t gVtemSends = 0;
+static int p2VtemSend(bool on, uint32_t hz, uint32_t vfront) {
+    if (!p2Up()) return -1;
+    static FrlCtx x;
+    x.e = p2Env();
+    gFrlStream = true;
+    const phxfrl::Ops o{&x, frlScdcRd, frlScdcWr, frlRegRd, frlRegWr, frlDmub, frlDelay, frlNow, frlDal};
+    phxfrl::vtemSend(o, on, hz, vfront);
+    gFrlStream = false;
+    gVtemSends++;
+    IOLog("PhxBringup: VTEM sent: VRR_EN %d, base %u Hz, vfront %u (packet 12, 0x98e7 now 0x%08x)\n", on ? 1 : 0, hz, vfront, gPhx->p2Rd(0x098e7));
+    return 0;
+}
 static int phxFrlSysctl SYSCTL_HANDLER_ARGS {
     int v = gFrlMode;
     const int err = sysctl_handle_int(oidp, &v, 0, req);

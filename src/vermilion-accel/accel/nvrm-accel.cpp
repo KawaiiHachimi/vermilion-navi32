@@ -1566,6 +1566,11 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
             fb->callPlatformFunction(sym, false, nullptr, nullptr, nullptr, nullptr);
             sym->release();
         }
+    if (head == 0) {   // b187: HDMI VRR: the frame is in the scan-out; PhxBringup's trigger ends the stretched frame (no-op while VRR is off)
+        static const OSSymbol *kick;   // no initializer: the kernel has no guard variables
+        if (!kick) kick = OSSymbol::withCStringNoCopy("phxVrrKick");
+        if (kick) fb->callPlatformFunction(kick, false, nullptr, nullptr, nullptr, nullptr);
+    }
     fIopVblSeq = head == 0 ? __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE) : 0;
     {
         uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);

@@ -147,6 +147,29 @@ static const W kPSdr[] = {
     {0x09934, 0x00000001, 0},
     {0x098e6, 0x00000003, 0}, {0x098eb, 0x00000000, 0},
 };
+// b186: HDMI VRR signalling. The VTEM (Video Timing Extended Metadata, an HDMI 2.1 extended-metadata packet) in generic packet 12 as
+// Linux's dcn30 HPO FRL encoder does (hpo_enc3_update_hdmi_info_packets: index 12 = info_frame->vtem). Layout as the encoder's DSC
+// EMP: hb0 0x7f, hb1 first | last, hb2 sequence 0, PB0 = New | VFR | Sync (0x86), PB2 organisation 1 (HDMI), PB4 data-set tag 1 (VTEM),
+// PB6 length 4, MD0 = VRR_EN (bit 0), MD1 = base vfront, MD2 = base refresh rate bits 9:8 (+ RB bit 2), MD3 = bits 7:0.
+// Register mapping from the captured Linux writes: packet n sits at dword offset 9 n of the packet RAM (AVI 0, DRM = index 4 at 0x24),
+// 0x9934 = 1 << n (frame update), enable = HDMI_TB_ENC_GENERIC_PACKET_CONTROL1 (0x98e7) bits 16/17 for packet 12 (SEND, CONT),
+// line = PACKET12_13_LINE (0x98ef) low field = 2. on = false sends the packet with VRR_EN = 0 (the sink leaves VRR), keeps it running.
+inline void vtemSend(const Ops &o, bool on, uint32_t hz, uint32_t vfront) {
+    const uint32_t md0 = on ? 1u : 0u;
+    const uint32_t w[9] = {
+        0x0000c07fu,                                              // hb0 0x7f, hb1 0xc0 (first, last), hb2 0
+        0x00010086u,                                              // PB0 0x86, PB1 0, PB2 1, PB3 0
+        0x00000001u | (4u << 16) | (md0 << 24),                   // PB4 1, PB5 0, PB6 4, PB7 = MD0
+        (vfront & 0xffu) | (((hz >> 8) & 3u) << 8) | ((hz & 0xffu) << 16),   // MD1, MD2, MD3
+        0, 0, 0, 0, 0,
+    };
+    o.regWr(o.c, 0x09935, 0x00000010);
+    o.regWr(o.c, 0x09931, 12u * 9u);
+    for (unsigned i = 0; i < 9; i++) o.regWr(o.c, 0x09932, w[i]);
+    o.regWr(o.c, 0x09934, 1u << 12);
+    o.regWr(o.c, 0x098ef, 2u);
+    o.regWr(o.c, 0x098e7, o.regRd(o.c, 0x098e7) | 0x00030000u);
+}
 inline void hdrOnly(const Ops &o, Result &r, bool hdr) {
     uint8_t c1 = 0;
     if (o.scdcRd(o.c, kScdcCfg1, &c1) || c1 != kCfg1Want) { r.rc = kRefused; r.why = "no FRL 12G x4 stream running (start 4K120 first)"; return; }
