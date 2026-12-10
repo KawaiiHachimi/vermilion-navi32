@@ -223,7 +223,14 @@ static void testGenericMonitorEdidAndFilter() {
         unsigned frl0 = 0, frl1 = 0;
         for (unsigned i = 0; i < c0.n; i++) frl0 += c0.entries[i].isFrl;
         for (unsigned i = 0; i < c1.n; i++) frl1 += c1.entries[i].isFrl;
-        ck(frl0 == 0 && c1.n == c0.n + 1 && frl1 == 1, "frl4k120 adds exactly the FRL 4K120 entry", c1.n, c0.n + 1);
+        unsigned hdr1 = 0, sdr1 = 0;
+        for (unsigned i = 0; i < c1.n; i++) { if (c1.entries[i].isFrl && c1.entries[i].isHdr) hdr1++; if (c1.entries[i].isFrl && !c1.entries[i].isHdr) sdr1++; }
+        ck(frl0 == 0 && c1.n == c0.n + 2 && frl1 == 2 && hdr1 == 1 && sdr1 == 1, "frl4k120 adds the FRL 4K120 entry and its HDR10 twin", c1.n, c0.n + 2);
+        {
+            int k1 = 0, k2 = 0;
+            for (unsigned i = 0; i < c1.n; i++) { const int k = phxdyn::frlKind(c1, c1.ptrs[i]); if (k == 1) k1++; if (k == 2) k2++; }
+            ck(k1 == 1 && k2 == 1, "frlKind tells the SDR entry (1) from the twin (2)", k1 * 10 + k2, 11);
+        }
         bool ok = false;
         for (unsigned i = 0; i < c1.n; i++) if (c1.entries[i].isFrl) ok = phxdyn::isFrlPlan(c1, c1.ptrs[i]) && c1.entries[i].timing.pclkKhz == 1188000;
         ck(ok, "isFrlPlan finds it and the pclk is 1188000", ok, 1);

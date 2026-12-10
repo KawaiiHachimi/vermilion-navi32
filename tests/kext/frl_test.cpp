@@ -55,6 +55,13 @@ int main() {
       CHECK(m.reg[0x05871] == 0x00030000); CHECK(m.reg[0x00124] == 0x0e190e0e); CHECK(m.reg[0x098d3] == 0x00001001); CHECK(m.reg[0x00141] == 0x46cf7100); }
     { M m; init(m); g3 = true; Ops o{&m, rd, wr, rr, rw, dm, dl, nw, dalf}; Result r; realRun(o, r, 220, true, true); g3 = false;
       CHECK(r.rc == kPass); CHECK(m.badReg == 0); CHECK(m.reg[0x04d14] == 0); }
+    { M m; init(m); g3 = true; Ops o{&m, rd, wr, rr, rw, dm, dl, nw, dalf}; Result r; realRun(o, r, 220, true, true, true); g3 = false;
+      CHECK(r.rc == kPass); CHECK(m.badReg == 0); CHECK(m.reg[0x098e6] == 0x00030003); CHECK(m.reg[0x098eb] == 2); }
+    { M m; init(m); m.scdc[0x31] = 0x36; g3 = true; Ops o{&m, rd, wr, rr, rw, dm, dl, nw, dalf}; Result r; hdrOnly(o, r, true); g3 = false;
+      CHECK(r.rc == kPass); CHECK(m.badReg == 0); CHECK(m.reg[0x098eb] == 2); CHECK(m.reg[0x03AA5] == 0xa); CHECK(m.reg[0x0418F] == 0xa); }
+    { M m; init(m); m.scdc[0x31] = 0x36; g3 = true; Ops o{&m, rd, wr, rr, rw, dm, dl, nw, dalf}; Result r; hdrOnly(o, r, false); g3 = false;
+      CHECK(r.rc == kPass); CHECK(m.badReg == 0); CHECK(m.reg[0x098eb] == 0); CHECK(m.reg[0x03AA5] == 8); CHECK(m.reg[0x0418F] == 8); }
+    { M m; init(m); g3 = true; Ops o{&m, rd, wr, rr, rw, dm, dl, nw, dalf}; Result r; hdrOnly(o, r, true); g3 = false; CHECK(r.rc == kRefused); CHECK(m.nwrites == 0); }
     { uint32_t c[16]; build(c, kCmdEq, kTail[2]); CHECK(shapeOk(c)); c[5] = 1; CHECK(!shapeOk(c)); build(c, kCmdPhyOn, kTail[1]); c[2]++; CHECK(!shapeOk(c)); }
     printf(fails ? "FAILED %d\n" : "all passed\n", fails);
     return fails != 0;

@@ -473,7 +473,7 @@ int p2FrlStart(int v, bool holdBusy) {
     x.g = phxp2::I2cGate{&x.e, 0};
     x.io = phxddc::Io{&x.g, phxp2::i2cGateRd, phxp2::i2cGateWr, phxp2::i2cGateDelay};
     x.dmubRc = 0;
-    gFrlStream = (v == 3 || v == 4);
+    gFrlStream = (v >= 3);
     const phxfrl::Ops o{&x, frlScdcRd, frlScdcWr, frlRegRd, frlRegWr, frlDmub, frlDelay, frlNow, frlDal};
     phxfrl::Result r;
     uint32_t ping[phxdmub::kCmdDw] = {0x0c000006u};
@@ -481,7 +481,8 @@ int p2FrlStart(int v, bool holdBusy) {
     const int pr = phxdmub::submit(x.e.io, gP2.dmub, x.e.vramBytes, ping, &w);   // firmware answers and the ring is idle
     if (pr != phxdmub::kOk) { r.rc = phxfrl::kRefused; r.why = "DMUB ping failed, nothing touched"; }
     else if (v == 1) phxfrl::dryRun(o, r);
-    else phxfrl::realRun(o, r, 220, v == 3 || v == 4, v == 4);
+    else if (v == 6 || v == 7) phxfrl::hdrOnly(o, r, v == 6);   // b182: infoframes only, on a running FRL stream
+    else phxfrl::realRun(o, r, 220, v >= 3, v >= 4, v == 5);
     gFrlStream = false;
     p2I2cLock(gPhx, 0);
     if (!holdBusy) OSCompareAndSwap(1, 0, &gP2Busy);
@@ -503,7 +504,7 @@ static int phxFrlSysctl SYSCTL_HANDLER_ARGS {
     const int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
     if (proc_suser(req->p)) return EPERM;
-    if (v < 1 || v > 4) return EINVAL;
+    if (v < 1 || v > 7) return EINVAL;
     if (!p2Up()) return ENXIO;
     if (p2FrlStart(v, false) == -1) return EBUSY;
     return 0;

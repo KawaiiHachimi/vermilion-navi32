@@ -64,7 +64,8 @@ inline bool shapeOk(const uint32_t *c) {
 }
 inline bool regWriteAllowed(uint32_t r) { return r == kRegLinkCtl || r == kRegClkCtl || r == kRegFrlCfg; }
 // b174 (mode 3): plus the registers of the generated tables.
-inline bool regWriteAllowed3(uint32_t r) { return regWriteAllowed(r) || streamRegAllowed(r); }
+// b185: + HUBP0 surface config and CNVC0 pixel format (the scan-out format of the HDR twin: 0xa ARGB2101010, 8 ARGB8888)
+inline bool regWriteAllowed3(uint32_t r) { return regWriteAllowed(r) || streamRegAllowed(r) || r == 0x03AA5u || r == 0x0418Fu; }
 // DAL messages of the Linux switch that set the display clocks: SetHardMinByFreq (9) DISPCLK 1228 / DPPCLK 1228 / DCFCLK 400 MHz,
 // SetMinDeepSleepDcfclk (13) 150 MHz.
 inline bool dalAllowed(uint32_t msg, uint32_t arg) {
@@ -123,7 +124,42 @@ inline void fail(const Ops &o, Result &r, int rc, const char *why) {
 }
 
 // mode 2. maxMs bounds the training loop (Linux: 220 ms, 320 ms at >= 16G).
-inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220, bool stream = false, bool plane = false) {
+// b181: HDR10 signalling captured from Linux (4K120 SDR -> HDR on, same board and TV): AVI infoframe with extended colourimetry
+// BT.2020 (PB2 0xe8, PB3 EC=110; Q = full range as in b179, checksum byte adjusted) and the HDR static-metadata (DRM) infoframe,
+// EOTF 2 = PQ, in generic packet slot 0x24; then the packet-enable words. The mastering values are Linux's, not macOS's.
+static const W kPHdr[] = {
+    {0x09935, 0x00000010, 0}, {0x09931, 0x00000000, 0},
+    {0x09932, 0x000d0282, 0}, {0x09932, 0xe8e81ef6, 0}, {0x09932, 0x00000076, 0}, {0x09932, 0x000008cb, 0}, {0x09932, 0x00001131, 0},
+    {0x09932, 0x00000000, 0}, {0x09932, 0x00000000, 0}, {0x09932, 0x00000000, 0}, {0x09932, 0x00000000, 0},
+    {0x09934, 0x00000001, 0},
+    {0x09935, 0x00000010, 0}, {0x09931, 0x00000024, 0},
+    {0x09932, 0x001a0187, 0}, {0x09932, 0x4800022a, 0}, {0x09932, 0x3439088a, 0}, {0x09932, 0x969baa21, 0}, {0x09932, 0x1308fc19, 0},
+    {0x09932, 0x0040423d, 0}, {0x09932, 0x00000000, 0}, {0x09932, 0x00000000, 0}, {0x09932, 0x00000000, 0},
+    {0x09934, 0x00000010, 0},
+    {0x098e6, 0x00030003, 0}, {0x098eb, 0x00000002, 0},
+};
+// b182: HDR10 (hdr = true) or plain SDR signalling (false) on a stream that already runs (the macOS 4K120 mode or mode 4): only the
+// infoframe / packet-enable writes of kPHdr / kPSdr. Refused unless the sink is on FRL (SCDC Config_1 = 0x36). No reboot needed.
+static const W kPSdr[] = {
+    {0x09935, 0x00000010, 0}, {0x09931, 0x00000000, 0},
+    {0x09932, 0x000d0282, 0}, {0x09932, 0x88281e16, 0}, {0x09932, 0x00000076, 0}, {0x09932, 0x000008cb, 0}, {0x09932, 0x00001131, 0},
+    {0x09932, 0x00000000, 0}, {0x09932, 0x00000000, 0}, {0x09932, 0x00000000, 0}, {0x09932, 0x00000000, 0},
+    {0x09934, 0x00000001, 0},
+    {0x098e6, 0x00000003, 0}, {0x098eb, 0x00000000, 0},
+};
+inline void hdrOnly(const Ops &o, Result &r, bool hdr) {
+    uint8_t c1 = 0;
+    if (o.scdcRd(o.c, kScdcCfg1, &c1) || c1 != kCfg1Want) { r.rc = kRefused; r.why = "no FRL 12G x4 stream running (start 4K120 first)"; return; }
+    if (hdr) applyW(o, kPHdr); else applyW(o, kPSdr);
+    // b185: the HDR twin scans out ARGB2101010 (Linux writes 0xa at 4K120 in both states; the link already carries 12 bpc: HDMI_TB_ENC_PIXEL_FORMAT 0x201),
+    // the plain entry ARGB8888 as macOS programs it. PhxAccel reads the format through phxScanFmt after the switch and copies accordingly.
+    const uint32_t fmt = hdr ? 0x0au : 0x08u;
+    o.regWr(o.c, 0x0418F, fmt);
+    o.regWr(o.c, 0x03AA5, fmt);
+    r.cfg1 = c1; r.rc = kPass; r.step = sStream;
+    r.why = hdr ? "HDR10 infoframes sent" : "SDR infoframes sent";
+}
+inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220, bool stream = false, bool plane = false, bool hdr = false) {
     if (!precheck(o, r)) return;
     const uint64_t t0 = o.nowUs(o.c);
     uint32_t cmd[16];
@@ -214,6 +250,7 @@ inline void realRun(const Ops &o, Result &r, uint32_t maxMs = 220, bool stream =
     if (stream && started) {
         r.step = sStream;
         applyW(o, kP5Strm);                       // stream encoder on
+        if (hdr) applyW(o, kPHdr);                // b181: BT.2020 AVI + HDR10 static-metadata infoframe
         applyW(o, kP6Otg);                        // DIG3 GC, DENTIST divider, ODM, test pattern, OPP
         static const uint32_t dm[6][2] = {{9, 0xc061c}, {9, 0x804cc}, {9, 0x904cc}, {9, 0xb0190}, {13, 0x96}, {9, 0x804cc}};
         for (const auto &m : dm) {

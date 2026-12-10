@@ -60,6 +60,7 @@ struct DynPlan {
     Timing      timing;
     bool        isStatic;
     const phxp0::Plan *staticPlan;
+    bool        isHdr;     // b183: the HDR10 twin of an FRL entry (same timing; the switch only changes the infoframes)
     bool        isFrl;     // b180: 3840x2160@120 over HDMI FRL: set through phxfrl (phx_pipe2.cpp p2FrlStart), not macSet
 };
 
@@ -749,6 +750,18 @@ inline unsigned buildCatalog(const uint8_t *edid, size_t edidLen, const LinkCap 
         }
     }
 
+    // b183: the HDR10 twin of the FRL 4K120 entry: the same timing listed twice, the second reporting HDR10 to macOS
+    // (CoreDisplay's HDR switch needs an HDR10 twin of the current mode). The re-link below fixes its pointers.
+    if (cap.frl4k120 && cat->n < kMaxModes) {
+        for (unsigned i = 0; i < cat->n; i++) {
+            if (!cat->entries[i].isFrl || cat->entries[i].isHdr) continue;
+            cat->entries[cat->n] = cat->entries[i];
+            cat->entries[cat->n].isHdr = true;
+            cat->n++;
+            break;
+        }
+    }
+
     // Re-link pointers inside cat->entries (in case struct was moved)
     for (unsigned i = 0; i < cat->n; i++) {
         if (!cat->entries[i].isStatic) {
@@ -795,6 +808,11 @@ inline unsigned toPublishedModes(const Catalog &cat, phxp0pub::Mode *out, unsign
 inline bool isFrlPlan(const Catalog &cat, const phxp0::Plan *p) {
     for (unsigned i = 0; i < cat.n; i++) if (cat.ptrs[i] == p && cat.entries[i].isFrl) return true;
     return false;
+}
+// b183: 0 = not an FRL entry, 1 = the SDR 4K120 entry, 2 = its HDR10 twin
+inline int frlKind(const Catalog &cat, const phxp0::Plan *p) {
+    for (unsigned i = 0; i < cat.n; i++) if (cat.ptrs[i] == p && cat.entries[i].isFrl) return cat.entries[i].isHdr ? 2 : 1;
+    return 0;
 }
 
 // Resolve a target_hz key from phxPipe0SetMode against a Catalog:
