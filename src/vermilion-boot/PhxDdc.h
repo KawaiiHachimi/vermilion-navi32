@@ -199,6 +199,27 @@ inline int scdcErrCount(const ScdcStatus &s, unsigned ch) {
     return ((s.err[2 * ch + 1] & 0x7f) << 8) | s.err[2 * ch];
 }
 
+// b171: the sink's HDMI 2.1 (FRL) view, reads only. Each register is one SCDC read (only the offset pointer is sent);
+// reading Update_0 (0x10) clears nothing (its bits are cleared by writing 1, which this never does). Stops at the first
+// failed read (d->step = its offset).
+struct ScdcFrl { uint8_t sinkVersion, update0, tmdsConfig, scrambler, config0, config1, testConfig, flags0, flags1, flags2; };
+inline int scdcReadFrl(const Io &io, unsigned line, ScdcFrl *s, Diag *d) {
+    if (!s) return kErrArg;
+    *s = ScdcFrl{};
+    const struct { uint8_t off; uint8_t *dst; } rows[] = {
+        {0x01, &s->sinkVersion}, {0x10, &s->update0}, {0x20, &s->tmdsConfig}, {0x21, &s->scrambler}, {0x30, &s->config0},
+        {0x31, &s->config1}, {0x35, &s->testConfig}, {0x40, &s->flags0}, {0x41, &s->flags1}, {0x42, &s->flags2}};
+    for (const auto &x : rows) {
+        if (d) d->step = x.off;
+        const int rc = scdcRead(io, line, x.off, x.dst, d);
+        if (rc != kOk) return rc;
+    }
+    return kOk;
+}
+inline unsigned scdcFrlRate(const ScdcFrl &s) { return s.config1 & 0xFu; }        // 0 = TMDS, 6 = 4 lanes x 12 Gbps
+inline unsigned scdcFfeLevels(const ScdcFrl &s) { return s.config1 >> 4; }
+inline bool scdcFltReady(const ScdcFrl &s) { return (s.flags0 & 0x40u) != 0; }    // sink ready for FRL link training
+
 // ---- Board connectors -----------------------------------------------------------------------------------------------
 // The board's display connectors, one row per VBIOS display path. Filled today from this card's display object table
 // (parsed by RedNavi parse_vbios_objects.py; HPD = pin - 1,

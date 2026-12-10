@@ -213,6 +213,28 @@ static void testGenericMonitorEdidAndFilter() {
     phxdyn::Catalog cat3{};
     phxdyn::buildCatalog(edid, sizeof edid, hbr3, nullptr, nullptr, 0, &cat3);
     ck(cat3.n == 9 && cat3.filteredOut == 1, "HBR3x4 10bpc admits 9 modes and rejects 4K120", cat3.n, 9);
+    // b180: HDMI (no DP link, fallback cap 660 MHz): 4K120 is listed only with frl4k120, and then as the FRL entry
+    {
+        phxdyn::LinkCap hd{0, 0, 10, 256ull << 20, 660000};
+        phxdyn::Catalog c0{}, c1{};
+        phxdyn::buildCatalog(edid, sizeof edid, hd, nullptr, nullptr, 0, &c0);
+        hd.frl4k120 = true;
+        phxdyn::buildCatalog(edid, sizeof edid, hd, nullptr, nullptr, 0, &c1);
+        unsigned frl0 = 0, frl1 = 0;
+        for (unsigned i = 0; i < c0.n; i++) frl0 += c0.entries[i].isFrl;
+        for (unsigned i = 0; i < c1.n; i++) frl1 += c1.entries[i].isFrl;
+        unsigned hdr1 = 0, sdr1 = 0;
+        for (unsigned i = 0; i < c1.n; i++) { if (c1.entries[i].isFrl && c1.entries[i].isHdr) hdr1++; if (c1.entries[i].isFrl && !c1.entries[i].isHdr) sdr1++; }
+        ck(frl0 == 0 && c1.n == c0.n + 2 && frl1 == 2 && hdr1 == 1 && sdr1 == 1, "frl4k120 adds the FRL 4K120 entry and its HDR10 twin", c1.n, c0.n + 2);
+        {
+            int k1 = 0, k2 = 0;
+            for (unsigned i = 0; i < c1.n; i++) { const int k = phxdyn::frlKind(c1, c1.ptrs[i]); if (k == 1) k1++; if (k == 2) k2++; }
+            ck(k1 == 1 && k2 == 1, "frlKind tells the SDR entry (1) from the twin (2)", k1 * 10 + k2, 11);
+        }
+        bool ok = false;
+        for (unsigned i = 0; i < c1.n; i++) if (c1.entries[i].isFrl) ok = phxdyn::isFrlPlan(c1, c1.ptrs[i]) && c1.entries[i].timing.pclkKhz == 1188000;
+        ck(ok, "isFrlPlan finds it and the pclk is 1188000", ok, 1);
+    }
 
     // Under HBR2 x4 @ 10 bpc (effective ~16.93 Gbps -> max pclk ~564 MHz @ 10bpc, ~705 MHz @ 8bpc):
     // 1440p144 (597 MHz) automatically downshifts to 8 bpc (14.33 Gbps <= 16.93 Gbps); 4K@120 (1188 MHz) is still rejected!

@@ -346,6 +346,8 @@ static int phxPipe2DetSysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug, OID_AUTO, phxpipe2_det, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxPipe2DetSysctl, "I",
             "b91 9 = DET 9/9/0/0, the two-display split (root; HUBP2/3 clocks off); reads DET1's size");
 
+#include "PhxRegDump.h"   // b172
+
 // b107 SCDC1: the Acer's SCDC as the sink sees the link, read over DDC1
 // (the board's HDMI connector) with phxddc::scdcReadStatus: reads only (each transfer writes just the offset pointer), no
 // SCDC register written, under edidBusy like the EDID reads; never touches the plan engine (no gP2Busy). Root only.
@@ -374,6 +376,163 @@ static int phxScdcSysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, phxscdc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxScdcSysctl, "A",
             "b107 SCDC of the HDMI sink on DDC1 (root, reads only): version, TMDS_Config, scrambler, lock flags, error counters");
+
+// b171: the same, for the FRL registers (reads only, no SCDC register written). Root only.
+static int phxScdcFrlSysctl SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    if (proc_suser(req->p)) return EPERM;   // it drives the DC_I2C engine
+    if (!gPhx || !gPhx->p2Ready()) return ENXIO;
+    if (!p2I2cLock(gPhx, 1)) return EBUSY;
+    phxp2::Env e{};
+    e.io = {gPhx, p2IoRd, p2IoWr, p2IoMmRd, p2IoMmWr, p2IoDelay};
+    phxp2::I2cGate g{&e, 0};
+    const phxddc::Io io{&g, phxp2::i2cGateRd, phxp2::i2cGateWr, phxp2::i2cGateDelay};
+    phxddc::Diag d{};
+    phxddc::ScdcFrl s{};
+    const int rc = phxddc::scdcReadFrl(io, 0, &s, &d);
+    p2I2cLock(gPhx, 0);
+    char b[320];
+    int len = snprintf(b, sizeof b, "rc=%d sink_version=%u update0=0x%02x tmds_config=0x%02x scrambler=0x%02x config0=0x%02x config1=0x%02x frl_rate=%u ffe=%u test_config=0x%02x flags0=0x%02x flt_ready=%d flags1=0x%02x flags2=0x%02x status=0x%x step=0x%02x stray=%u",
+                       rc, s.sinkVersion, s.update0, s.tmdsConfig, s.scrambler, s.config0, s.config1, phxddc::scdcFrlRate(s),
+                       phxddc::scdcFfeLevels(s), s.testConfig, s.flags0, phxddc::scdcFltReady(s) ? 1 : 0, s.flags1, s.flags2,
+                       d.status, d.step, g.stray);
+    if (len < 0) len = 0;
+    if (len > static_cast<int>(sizeof b) - 1) len = sizeof b - 1;
+    return SYSCTL_OUT(req, b, static_cast<size_t>(len) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxscdc_frl, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxScdcFrlSysctl, "A",
+            "b171 SCDC FRL registers of the HDMI sink on DDC1 (root, reads only): update, config, FRL rate, FLT_ready, status");
+
+// b172: debug.phxregdump (+ _data): the registers the Linux 4K60 -> 4K120 HDMI switch wrote (PhxRegDump.h), read here for a
+// comparison with what Linux ends up writing. Reads only, nothing is written. Root writes 0 (all) or a group number to
+// debug.phxregdump; debug.phxregdump_data returns "group n: 0xREG=0xVALUE ..." (0xffffffff = unreadable). Under gP2Busy.
+static char gRegDumpBuf[12288];
+static int gRegDumpRc = -1;
+static int phxRegDumpSysctl SYSCTL_HANDLER_ARGS {
+    int v = gRegDumpRc;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (proc_suser(req->p)) return EPERM;
+    if (v < 0 || static_cast<unsigned>(v) > phxregdump::kGroups) return EINVAL;
+    if (!gPhx || !gPhx->p2Ready()) return ENXIO;
+    if (!OSCompareAndSwap(0, 1, &gP2Busy)) return EBUSY;
+    const unsigned lo = v ? phxregdump::kGroupStart[v - 1] : 0u, hi = v ? phxregdump::kGroupStart[v] : phxregdump::kCount;
+    int n = snprintf(gRegDumpBuf, sizeof gRegDumpBuf, "group %d (%u regs):", v, hi - lo);
+    for (unsigned i = lo; i < hi && n > 0 && n < static_cast<int>(sizeof gRegDumpBuf) - 24; i++) {
+        const uint32_t r = phxregdump::kRegs[i];
+        n += snprintf(gRegDumpBuf + n, sizeof gRegDumpBuf - static_cast<size_t>(n), "%s0x%05x=0x%08x", (i - lo) % 6 ? " " : "\n", r, gPhx->p2Rd(r));
+    }
+    OSCompareAndSwap(1, 0, &gP2Busy);
+    gRegDumpRc = v;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxregdump, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxRegDumpSysctl, "I",
+            "b172 root writes 0 (all) or a group 1..N: read the registers of the Linux 4K120 HDMI switch (reads only)");
+static int phxRegDumpDataSysctl SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    size_t len = 0;
+    while (len < sizeof gRegDumpBuf - 1 && gRegDumpBuf[len]) len++;
+    return SYSCTL_OUT(req, gRegDumpBuf, len + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxregdump_data, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxRegDumpDataSysctl, "A",
+            "b172 the last debug.phxregdump result");
+
+// b173: debug.phxfrl (+ _stat): HDMI FRL link-only test (PhxFrl.h). Root writes 1 = dry run (checks and reads only) or
+// 2 = REAL run: the TMDS link is torn down and FRL 12G x4 trained; no video stream, so the screen goes black and only a
+// reboot restores 4K60. Nothing is persisted. Under gP2Busy and the I2C lock; the DMUB commands go through phxfrl::shapeOk
+// (three exact shapes), the register writes through the three HPO link-encoder registers only.
+#include "PhxFrl.h"
+struct FrlCtx { phxp2::Env e; phxp2::I2cGate g; phxddc::Io io; unsigned dmubRc; };
+static int frlScdcRd(void *c, uint8_t off, uint8_t *v) { FrlCtx *x = static_cast<FrlCtx *>(c); phxddc::Diag d{}; return phxddc::scdcRead(x->io, 0, off, v, &d); }
+static int frlScdcWr(void *c, uint8_t off, uint8_t v) { FrlCtx *x = static_cast<FrlCtx *>(c); phxddc::Diag d{}; return phxddc::scdcWrite(x->io, 0, off, v, &d); }
+static uint32_t frlRegRd(void *, uint32_t r) { return gPhx->p2Rd(r); }
+static bool gFrlStream;   // mode 3: the generated stream tables are writable too
+static void frlRegWr(void *, uint32_t r, uint32_t v) { if (gFrlStream ? phxfrl::regWriteAllowed3(r) : phxfrl::regWriteAllowed(r)) gPhx->p2Wr(r, v); }
+static uint32_t frlDal(void *, uint32_t msg, uint32_t arg) { return phxfrl::dalAllowed(msg, arg) ? p2Dal(gPhx, msg, arg) : 0u; }
+static bool frlChk(const uint32_t *c, const void *, const char **why) { if (phxfrl::shapeOk(c)) return true; *why = "not one of the three FRL shapes"; return false; }
+static int frlDmub(void *c, const uint32_t *cmd) {
+    FrlCtx *x = static_cast<FrlCtx *>(c);
+    const char *w = nullptr;
+    const int rc = phxdmub::submitWith(x->e.io, gP2.dmub, x->e.vramBytes, cmd, frlChk, nullptr, &w);
+    x->dmubRc = static_cast<unsigned>(rc);
+    return rc;
+}
+static void frlDelay(void *c, uint32_t us) { p2IoDelay(c, us); }
+static uint64_t frlNow(void *) { return p2NowUs(gPhx); }
+static char gFrlBuf[1600] = "never run";
+static int gFrlMode = 0;
+// b180: the whole run. holdBusy = the caller already owns gP2Busy (the macOS mode-switch path); returns the phxfrl rc, -1 = not run.
+int p2FrlStart(int v, bool holdBusy) {
+    if (!p2Up()) return -1;
+    if (!holdBusy && !OSCompareAndSwap(0, 1, &gP2Busy)) return -1;
+    if (!p2I2cLock(gPhx, 1)) { if (!holdBusy) OSCompareAndSwap(1, 0, &gP2Busy); return -1; }
+    static FrlCtx x;
+    x.e = p2Env();
+    x.g = phxp2::I2cGate{&x.e, 0};
+    x.io = phxddc::Io{&x.g, phxp2::i2cGateRd, phxp2::i2cGateWr, phxp2::i2cGateDelay};
+    x.dmubRc = 0;
+    gFrlStream = (v >= 3);
+    const phxfrl::Ops o{&x, frlScdcRd, frlScdcWr, frlRegRd, frlRegWr, frlDmub, frlDelay, frlNow, frlDal};
+    phxfrl::Result r;
+    uint32_t ping[phxdmub::kCmdDw] = {0x0c000006u};
+    const char *w = nullptr;
+    const int pr = phxdmub::submit(x.e.io, gP2.dmub, x.e.vramBytes, ping, &w);   // firmware answers and the ring is idle
+    if (pr != phxdmub::kOk) { r.rc = phxfrl::kRefused; r.why = "DMUB ping failed, nothing touched"; }
+    else if (v == 1) phxfrl::dryRun(o, r);
+    else if (v == 6 || v == 7) phxfrl::hdrOnly(o, r, v == 6);   // b182: infoframes only, on a running FRL stream
+    else phxfrl::realRun(o, r, 220, v >= 3, v >= 4, v == 5);
+    gFrlStream = false;
+    p2I2cLock(gPhx, 0);
+    if (!holdBusy) OSCompareAndSwap(1, 0, &gP2Busy);
+    gFrlMode = v;
+    snprintf(gFrlBuf, sizeof gFrlBuf, "mode=%d rc=%d step=%d why=\"%s\" sink_ver=%u flags0=0x%02x cfg1=0x%02x update0=0x%02x ltp=0x%02x,0x%02x iters=%u flt_updates=%u frl_cfg=0x%08x ms=%u dmub_rc=%d ping_rc=%d gdmub_dead=%d dal_fail=%d err=%02x,%02x,%02x otg=0x%08x dig3=0x%08x",
+             v, r.rc, r.step, r.why, r.sinkVer, r.flags0, r.cfg1, r.upd, r.ltp[0], r.ltp[1], r.iters, r.flt, r.cfg9965, r.elapsedMs,
+             static_cast<int>(x.dmubRc), pr, gP2.dmub.dead, r.dalFail, r.err[0], r.err[1], r.err[2], r.otg, r.dig);
+    {
+        size_t n = strlen(gFrlBuf);
+        n += snprintf(gFrlBuf + n, sizeof gFrlBuf - n, " verified=%u mismatches=%u:", r.verified, r.mmN);
+        for (unsigned i = 0; i < r.mmN && i < 14 && n + 40 < sizeof gFrlBuf; i++)
+            n += snprintf(gFrlBuf + n, sizeof gFrlBuf - n, " %05x:%08x>%08x", r.mmReg[i], r.mmWant[i], r.mmGot[i]);
+    }
+    IOLog("PhxBringup: debug.phxfrl=%d: %s\n", v, gFrlBuf);
+    return r.rc;
+}
+// b186: the HDMI VRR packet (VTEM) on the running FRL stream; register writes only, no I2C, so the VRR range code can call it under
+// gP2Busy and scanLock. Returns 0 when sent.
+static uint32_t gVtemSends = 0;
+static int p2VtemSend(bool on, uint32_t hz, uint32_t vfront) {
+    if (!p2Up()) return -1;
+    static FrlCtx x;
+    x.e = p2Env();
+    gFrlStream = true;
+    const phxfrl::Ops o{&x, frlScdcRd, frlScdcWr, frlRegRd, frlRegWr, frlDmub, frlDelay, frlNow, frlDal};
+    phxfrl::vtemSend(o, on, hz, vfront);
+    gFrlStream = false;
+    gVtemSends++;
+    IOLog("PhxBringup: VTEM sent: VRR_EN %d, base %u Hz, vfront %u (packet 12, 0x98e7 now 0x%08x)\n", on ? 1 : 0, hz, vfront, gPhx->p2Rd(0x098e7));
+    return 0;
+}
+static int phxFrlSysctl SYSCTL_HANDLER_ARGS {
+    int v = gFrlMode;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (proc_suser(req->p)) return EPERM;
+    if (v < 1 || v > 7) return EINVAL;
+    if (!p2Up()) return ENXIO;
+    if (p2FrlStart(v, false) == -1) return EBUSY;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxfrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxFrlSysctl, "I",
+            "b173/b174 root: 1 = FRL dry run (reads only), 2 = REAL link-only FRL 12Gx4 test, 3 = REAL link + clocks + stream encoder at 4K120 with the test pattern (screen goes black or gray; reboot restores)");
+static int phxFrlStatSysctl SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    return SYSCTL_OUT(req, gFrlBuf, strlen(gFrlBuf) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxfrl_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxFrlStatSysctl, "A",
+            "b173 the last debug.phxfrl result");
 
 static int phxPipe2StatSysctl SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;

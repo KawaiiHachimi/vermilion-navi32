@@ -362,6 +362,7 @@ class PhxAMDFB : public IOFramebuffer {
     // follow the lit mode once PhxBringup resizes the scan-out (head 0 with phx-p0-keys), else they stay these
     uint32_t fBootW = 0, fBootH = 0, fBootRowBytes = 0;
     uint32_t fVrrMinHz = 0;   // Adaptive Sync: Variable's floor while it is offered (phxhead::vrrFloor; 0 = not offered)
+    IOService *fKickSvc = nullptr;   // b187: PhxBringup, for "phxVrrKick" (retained once)
     bool fVrrFloorFn = false; // PhxBringup b146+: "phxVrrSet" takes the floor
     uint32_t fVrrSaid = 0;    // Adaptive Sync: mode ids whose extension was logged (bit per id)
     bool fHdrOk = false;      // HDR: the twins are listed (the monitor, gPhxHdr, PhxBringup b145+); set with the mode list
@@ -390,6 +391,18 @@ class PhxAMDFB : public IOFramebuffer {
         if (!fHead && fPubN && mode >= 1 && (unsigned)mode <= fPubN) { *out = fPub[(unsigned)mode - 1]; return true; }
         return false;
     }
+    // b183: a published row with the same timing as an earlier one is its HDR10 twin (PhxBringup b183 lists the FRL 4K120
+    // entry twice); CoreDisplay's SupportsHDRMode looks for exactly that: another mode id of the current timing with HDR10.
+    bool pubIsHdrTwin(IODisplayModeID mode) const {
+        if (fHead || mode < 2 || (unsigned)mode > fPubN) return false;
+        const phxp0pub::Mode &m = fPub[(unsigned)mode - 1];
+        for (unsigned j = 0; j + 1 < (unsigned)mode; j++) {
+            const phxp0pub::Mode &o = fPub[j];
+            if (o.w == m.w && o.h == m.h && o.milliHz == m.milliHz && o.pclkHz == m.pclkHz && o.hTotal == m.hTotal && o.vTotal == m.vTotal) return true;
+        }
+        return false;
+    }
+    bool pubHasHdrTwin() const { for (unsigned i = 2; i <= fPubN; i++) if (pubIsHdrTwin((IODisplayModeID)i)) return true; return false; }
     const phxhead::HeadMode *pubHeadMode(IODisplayModeID mode) const {
         if (!fHead && fPubN && mode >= 1 && (unsigned)mode <= fPubN) return &fPubHM[(unsigned)mode - 1];
         return nullptr;
@@ -434,14 +447,14 @@ class PhxAMDFB : public IOFramebuffer {
             const IOReturn a = getInformationForDisplayMode(id, &info);
             const IOReturn c = getPixelInformation(id, 0, kIOFBSystemAperture, &pi);
             const IOReturn d = getTimingInfoForDisplayMode(id, &ti);
-            len += snprintf(b + len, (size_t)(n - len), "id %u: info 0x%x %ux%u %u mHz | pix 0x%x %ux%u row %u | timing 0x%x %s\n",
+            len += snprintf(b + len, (size_t)(n - len), "id %u: info 0x%x %ux%u %u mHz | pix 0x%x %ux%u row %u | timing 0x%x %s dr %u twin %d\n",
                             (unsigned)id, (unsigned)a, (unsigned)info.nominalWidth, (unsigned)info.nominalHeight,
                             (unsigned)(((uint64_t)info.refreshRate * 1000) >> 16), (unsigned)c, (unsigned)pi.activeWidth,
                             (unsigned)pi.activeHeight, (unsigned)pi.bytesPerRow, (unsigned)d,
-                            (ti.flags & kIODetailedTimingValid) ? "valid" : "none");
+                            (ti.flags & kIODetailedTimingValid) ? "valid" : "none", (unsigned)ti.detailedInfo.v2.dynamicRange, (int)pubIsHdrTwin(id));
         }
-        len += snprintf(b + len, (size_t)(n - len), "listed %u, current id %u, gate %s\n", fNModes, (unsigned)fModeId,
-                        gHead0OfferOpen ? "open" : "closed");
+        len += snprintf(b + len, (size_t)(n - len), "listed %u, current id %u, gate %s, fHdr %d fHdrOk %d fVrrMinHz %u\n", fNModes, (unsigned)fModeId,
+                        gHead0OfferOpen ? "open" : "closed", (int)fHdr, (int)fHdrOk, fVrrMinHz);
         return len;
     }
     static constexpr uint64_t kFrameNs = 16666667ull;   // 60 Hz, when the refresh cannot be measured
@@ -1088,7 +1101,7 @@ public:
                 // HDR: SDR modes as the pipe sends them; the HDR twins report HDR10 (Apple's AMD driver copies these
                 // from its own timings; CoreDisplay's SupportsHDRMode looks for the HDR10 twin of the current mode)
                 const phxhead::HeadMode *hm = fHead ? nullptr : phxhead::headMode(0, (uint32_t)mode);
-                const bool hdr = hm && phxhead::isHdrTwin(*hm);
+                const bool hdr = fPubN ? pubIsHdrTwin(mode) : (hm && phxhead::isHdrTwin(*hm));   // b183: a published twin
                 d.pixelEncoding = kIOPixelEncodingRGB444;
                 d.bitsPerColorComponent = hdr ? kIOBitsPerColorComponent10 : kIOBitsPerColorComponent8;
                 d.colorimetry = hdr ? kIOColorimetryBT2020 : kIOColorimetrysRGB;
@@ -1382,6 +1395,15 @@ public:
             return flipBack(r);
         }
         if (fn && fn->isEqualTo(PHX_FB_FN_FLIP_COMMIT)) return flipCommit();
+        if (fn && fn->isEqualTo("phxVrrKick")) {   // b187: the CPU copy finished a frame: PhxBringup's VRR trigger (HDMI VRR at 4K120)
+            if (fHead != 0 || !fVrrFloorFn) return kIOReturnSuccess;
+            if (!fKickSvc) fKickSvc = copyBringup("phx-vrr-fn");   // kept: one lookup, not one per frame
+            if (!fKickSvc) return kIOReturnNotReady;
+            static const OSSymbol *ks;   // no initializer: the kernel has no guard variables
+            if (!ks) ks = OSSymbol::withCStringNoCopy("phxVrrKick");
+            if (!ks) return kIOReturnNoMemory;
+            return fKickSvc->callPlatformFunction(ks, false, nullptr, nullptr, nullptr, nullptr);
+        }
         if (fn && fn->isEqualTo(PHX_FB_FN_SCAN_FOREIGN)) return scanForeign() ? kIOReturnSuccess : kIOReturnNotFound;
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_ALLOC)) return vramAlloc((NVRMVramRequest *)p1);
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_FREE)) return vramFree((NVRMVramRequest *)p1);
@@ -1744,6 +1766,9 @@ bool PhxAMDFB::start(IOService *provider)
             if (fPubN) { for (unsigned k = 0; k < fPubN; k++) ids[k] = fPub[k].id; n = fPubN; }   // navi32: the engine's table
             else n = phxhead::modeList(0, oe, olen, fWidth, fHeight, ids, fAnySize, fVrrMinHz != 0,   // (no shadowing: n is read below)
                                        fHdrOk = fVrrMinHz != 0 && gPhxHdr && hdrFn);
+            if (fPubN) fHdrOk = fVrrMinHz != 0 && gPhxHdr && hdrFn && pubHasHdrTwin();   // b183: the engine's table lists an HDR10 twin
+            if (fPubN) PFBLOG("hdr: fHdrOk %d (vrr floor %u, debug.phxfb0_hdr %d, bringup b145+ %d, HDR10 twin in the engine's table %d, %u rows)", (int)fHdrOk, fVrrMinHz,
+                              gPhxHdr, (int)hdrFn, (int)pubHasHdrTwin(), fPubN);   // b184
             const uint32_t cur = fHTotal ? (fPubN ? pubModeForTotals(fHTotal, fVTotal, fRefreshMilliHz)
                                                : phxhead::modeForTotals(0, fHTotal, fVTotal, ids, n)) : 0;
             if (n >= 2 && cur) { memcpy(fModeIds, ids, n * sizeof ids[0]); fNModes = n; fModeId = fBootModeId = cur; gHead0NModes = (int)n; gHead0Mode = (int)cur; }
