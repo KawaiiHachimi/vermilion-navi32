@@ -346,6 +346,8 @@ static int phxPipe2DetSysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug, OID_AUTO, phxpipe2_det, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxPipe2DetSysctl, "I",
             "b91 9 = DET 9/9/0/0, the two-display split (root; HUBP2/3 clocks off); reads DET1's size");
 
+#include "PhxRegDump.h"   // b172
+
 // b107 SCDC1: the Acer's SCDC as the sink sees the link, read over DDC1
 // (the board's HDMI connector) with phxddc::scdcReadStatus: reads only (each transfer writes just the offset pointer), no
 // SCDC register written, under edidBusy like the EDID reads; never touches the plan engine (no gP2Busy). Root only.
@@ -374,6 +376,321 @@ static int phxScdcSysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, phxscdc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxScdcSysctl, "A",
             "b107 SCDC of the HDMI sink on DDC1 (root, reads only): version, TMDS_Config, scrambler, lock flags, error counters");
+
+// b171: the same, for the FRL registers (reads only, no SCDC register written). Root only.
+static int phxScdcFrlSysctl SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    if (proc_suser(req->p)) return EPERM;   // it drives the DC_I2C engine
+    if (!gPhx || !gPhx->p2Ready()) return ENXIO;
+    if (!p2I2cLock(gPhx, 1)) return EBUSY;
+    phxp2::Env e{};
+    e.io = {gPhx, p2IoRd, p2IoWr, p2IoMmRd, p2IoMmWr, p2IoDelay};
+    phxp2::I2cGate g{&e, 0};
+    const phxddc::Io io{&g, phxp2::i2cGateRd, phxp2::i2cGateWr, phxp2::i2cGateDelay};
+    phxddc::Diag d{};
+    phxddc::ScdcFrl s{};
+    const int rc = phxddc::scdcReadFrl(io, 0, &s, &d);
+    p2I2cLock(gPhx, 0);
+    char b[320];
+    int len = snprintf(b, sizeof b, "rc=%d sink_version=%u update0=0x%02x tmds_config=0x%02x scrambler=0x%02x config0=0x%02x config1=0x%02x frl_rate=%u ffe=%u test_config=0x%02x flags0=0x%02x flt_ready=%d flags1=0x%02x flags2=0x%02x status=0x%x step=0x%02x stray=%u",
+                       rc, s.sinkVersion, s.update0, s.tmdsConfig, s.scrambler, s.config0, s.config1, phxddc::scdcFrlRate(s),
+                       phxddc::scdcFfeLevels(s), s.testConfig, s.flags0, phxddc::scdcFltReady(s) ? 1 : 0, s.flags1, s.flags2,
+                       d.status, d.step, g.stray);
+    if (len < 0) len = 0;
+    if (len > static_cast<int>(sizeof b) - 1) len = sizeof b - 1;
+    return SYSCTL_OUT(req, b, static_cast<size_t>(len) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxscdc_frl, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxScdcFrlSysctl, "A",
+            "b171 SCDC FRL registers of the HDMI sink on DDC1 (root, reads only): update, config, FRL rate, FLT_ready, status");
+
+// b172: debug.phxregdump (+ _data): the registers the Linux 4K60 -> 4K120 HDMI switch wrote (PhxRegDump.h), read here for a
+// comparison with what Linux ends up writing. Reads only, nothing is written. Root writes 0 (all) or a group number to
+// debug.phxregdump; debug.phxregdump_data returns "group n: 0xREG=0xVALUE ..." (0xffffffff = unreadable). Under gP2Busy.
+static char gRegDumpBuf[12288];
+static int gRegDumpRc = -1;
+static int phxRegDumpSysctl SYSCTL_HANDLER_ARGS {
+    int v = gRegDumpRc;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (proc_suser(req->p)) return EPERM;
+    if (v < 0 || static_cast<unsigned>(v) > phxregdump::kGroups) return EINVAL;
+    if (!gPhx || !gPhx->p2Ready()) return ENXIO;
+    if (!OSCompareAndSwap(0, 1, &gP2Busy)) return EBUSY;
+    const unsigned lo = v ? phxregdump::kGroupStart[v - 1] : 0u, hi = v ? phxregdump::kGroupStart[v] : phxregdump::kCount;
+    int n = snprintf(gRegDumpBuf, sizeof gRegDumpBuf, "group %d (%u regs):", v, hi - lo);
+    for (unsigned i = lo; i < hi && n > 0 && n < static_cast<int>(sizeof gRegDumpBuf) - 24; i++) {
+        const uint32_t r = phxregdump::kRegs[i];
+        n += snprintf(gRegDumpBuf + n, sizeof gRegDumpBuf - static_cast<size_t>(n), "%s0x%05x=0x%08x", (i - lo) % 6 ? " " : "\n", r, gPhx->p2Rd(r));
+    }
+    OSCompareAndSwap(1, 0, &gP2Busy);
+    gRegDumpRc = v;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxregdump, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxRegDumpSysctl, "I",
+            "b172 root writes 0 (all) or a group 1..N: read the registers of the Linux 4K120 HDMI switch (reads only)");
+static int phxRegDumpDataSysctl SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    size_t len = 0;
+    while (len < sizeof gRegDumpBuf - 1 && gRegDumpBuf[len]) len++;
+    return SYSCTL_OUT(req, gRegDumpBuf, len + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxregdump_data, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxRegDumpDataSysctl, "A",
+            "b172 the last debug.phxregdump result");
+
+// b173: debug.phxfrl (+ _stat): HDMI FRL link-only test (PhxFrl.h). Root writes 1 = dry run (checks and reads only) or
+// 2 = REAL run: the TMDS link is torn down and FRL 12G x4 trained; no video stream, so the screen goes black and only a
+// reboot restores 4K60. Nothing is persisted. Under gP2Busy and the I2C lock; the DMUB commands go through phxfrl::shapeOk
+// (three exact shapes), the register writes through the three HPO link-encoder registers only.
+#include <kern/thread_call.h>
+#include "PhxFrl.h"
+// b211: black the picture (DPG0 solid colour) while the scan-out format flips, then back after debug.phxhdr_black_ms (the CPU copy has converted the surface)
+extern int gPhxHdrBlackMs;   // phx_sysctl.cpp
+static thread_call_t gHdrBlackTc;
+static bool gHdrBlackOn;
+static uint32_t gHdrBlackSave[4];   // control, R, G, B
+static constexpr uint32_t kDpg0Ctl = 0x04D14, kDpg0R = 0x04D17, kDpg0G = 0x04D18, kDpg0B = 0x04D19, kDpg0CtlMask = 0x01ff3171, kDpgSolidOn = 0x41;
+static void p2HdrBlackOff(thread_call_param_t, thread_call_param_t) {
+    if (!gPhx || !gHdrBlackOn) return;
+    gPhx->p2Wr(kDpg0R, gHdrBlackSave[1]); gPhx->p2Wr(kDpg0G, gHdrBlackSave[2]); gPhx->p2Wr(kDpg0B, gHdrBlackSave[3]);
+    gPhx->p2Wr(kDpg0Ctl, gHdrBlackSave[0]);
+    gHdrBlackOn = false;
+    IOLog("PhxBringup: b211: picture back after the scan-out format change\n");
+}
+static void p2HdrBlack(bool on) {
+    const int ms = gPhxHdrBlackMs;
+    if (!gPhx || ms <= 0) return;
+    if (on) {
+        if (gHdrBlackOn) return;
+        gHdrBlackSave[0] = gPhx->p2Rd(kDpg0Ctl); gHdrBlackSave[1] = gPhx->p2Rd(kDpg0R); gHdrBlackSave[2] = gPhx->p2Rd(kDpg0G); gHdrBlackSave[3] = gPhx->p2Rd(kDpg0B);
+        gPhx->p2Wr(kDpg0R, 0); gPhx->p2Wr(kDpg0G, 0); gPhx->p2Wr(kDpg0B, 0);
+        gPhx->p2Wr(kDpg0Ctl, (gHdrBlackSave[0] & ~kDpg0CtlMask) | kDpgSolidOn);
+        gHdrBlackOn = true;
+    } else if (gHdrBlackOn) {
+        if (!gHdrBlackTc) gHdrBlackTc = thread_call_allocate(p2HdrBlackOff, nullptr);
+        if (gHdrBlackTc) { uint64_t d; clock_interval_to_deadline(static_cast<uint32_t>(ms), kMillisecondScale, &d); thread_call_enter_delayed(gHdrBlackTc, d); }
+        else p2HdrBlackOff(nullptr, nullptr);
+    }
+}
+// the kext stops: no timer may fire into unloaded code, and the picture must not stay black
+void phxHdrBlackStop() {
+    if (gHdrBlackTc) { thread_call_cancel_wait(gHdrBlackTc); thread_call_free(gHdrBlackTc); gHdrBlackTc = nullptr; }
+    p2HdrBlackOff(nullptr, nullptr);
+}
+// b212: PhxAMDFB announced (phxScanFmt, bit 31) that it calls phxHdrUnblank after its first frame copy in the new format: hold the black until then
+extern int gPhxHdrBlackHoldMs;   // phx_sysctl.cpp, default 10000 = the safety timeout
+void phxHdrBlackHold() {
+    if (!gHdrBlackOn || gPhxHdrBlackHoldMs <= 0 || !gHdrBlackTc) return;
+    thread_call_cancel(gHdrBlackTc);
+    uint64_t d; clock_interval_to_deadline(static_cast<uint32_t>(gPhxHdrBlackHoldMs), kMillisecondScale, &d);
+    thread_call_enter_delayed(gHdrBlackTc, d);
+}
+void phxHdrUnblank() {
+    if (!gHdrBlackOn) return;
+    if (gHdrBlackTc) thread_call_cancel(gHdrBlackTc);
+    p2HdrBlackOff(nullptr, nullptr);
+}
+struct FrlCtx { phxp2::Env e; phxp2::I2cGate g; phxddc::Io io; unsigned dmubRc; };
+static int frlScdcRd(void *c, uint8_t off, uint8_t *v) { FrlCtx *x = static_cast<FrlCtx *>(c); phxddc::Diag d{}; return phxddc::scdcRead(x->io, 0, off, v, &d); }
+static int frlScdcWr(void *c, uint8_t off, uint8_t v) { FrlCtx *x = static_cast<FrlCtx *>(c); phxddc::Diag d{}; return phxddc::scdcWrite(x->io, 0, off, v, &d); }
+static uint32_t frlRegRd(void *, uint32_t r) { return gPhx->p2Rd(r); }
+static bool gFrlStream;   // mode 3: the generated stream tables are writable too
+static bool gFrlTd;       // b213 mode 8: the teardown registers
+static void frlRegWr(void *, uint32_t r, uint32_t v) { if (gFrlTd ? phxfrl::regWriteAllowedTd(r) : gFrlStream ? phxfrl::regWriteAllowed3(r) : phxfrl::regWriteAllowed(r)) gPhx->p2Wr(r, v); }
+static uint32_t frlDal(void *, uint32_t msg, uint32_t arg) { return phxfrl::dalAllowed(msg, arg) ? p2Dal(gPhx, msg, arg) : 0u; }
+static bool frlChk(const uint32_t *c, const void *, const char **why) { if (phxfrl::shapeOk(c)) return true; *why = "not one of the three FRL shapes"; return false; }
+static int frlDmub(void *c, const uint32_t *cmd) {
+    FrlCtx *x = static_cast<FrlCtx *>(c);
+    const char *w = nullptr;
+    const int rc = phxdmub::submitWith(x->e.io, gP2.dmub, x->e.vramBytes, cmd, frlChk, nullptr, &w);
+    x->dmubRc = static_cast<unsigned>(rc);
+    return rc;
+}
+static void frlDelay(void *c, uint32_t us) { p2IoDelay(c, us); }
+static uint64_t frlNow(void *) { return p2NowUs(gPhx); }
+static uint32_t gSnapReg[192], gSnapVal[192];   // b214: the 4K60 state before the FRL start
+static unsigned gSnapN;
+static char gFrlBuf[1600] = "never run";
+static int gFrlMode = 0;
+// b180: the whole run. holdBusy = the caller already owns gP2Busy (the macOS mode-switch path); returns the phxfrl rc, -1 = not run.
+int p2FrlStart(int v, bool holdBusy) {
+    if (!p2Up()) return -1;
+    if (!holdBusy && !OSCompareAndSwap(0, 1, &gP2Busy)) return -1;
+    if (!p2I2cLock(gPhx, 1)) { if (!holdBusy) OSCompareAndSwap(1, 0, &gP2Busy); return -1; }
+    static FrlCtx x;
+    x.e = p2Env();
+    x.g = phxp2::I2cGate{&x.e, 0};
+    x.io = phxddc::Io{&x.g, phxp2::i2cGateRd, phxp2::i2cGateWr, phxp2::i2cGateDelay};
+    x.dmubRc = 0;
+    gFrlStream = (v >= 3 && v < 8);
+    gFrlTd = (v >= 8);
+    const phxfrl::Ops o{&x, frlScdcRd, frlScdcWr, frlRegRd, frlRegWr, frlDmub, frlDelay, frlNow, frlDal};
+    phxfrl::Result r;
+    uint32_t ping[phxdmub::kCmdDw] = {0x0c000006u};
+    const char *w = nullptr;
+    const int pr = phxdmub::submit(x.e.io, gP2.dmub, x.e.vramBytes, ping, &w);   // firmware answers and the ring is idle
+    if (pr != phxdmub::kOk) { r.rc = phxfrl::kRefused; r.why = "DMUB ping failed, nothing touched"; }
+    else if (v == 1) phxfrl::dryRun(o, r);
+    else if (v == 6 || v == 7) {   // b182: infoframes only, on a running FRL stream; b211: the picture is black while the scan-out format flips
+        p2HdrBlack(true);
+        phxfrl::hdrOnly(o, r, v == 6);
+        p2HdrBlack(false);
+    }
+    else if (v == 8) phxfrl::teardown(o, r);   // b213
+    else if (v == 11) phxfrl::sinkStatus(o, r);   // b217
+    else if (v == 9 || v == 10 || (v >= 12 && v <= 16)) phxfrl::up(o, r, gSnapReg, gSnapVal, gSnapN, v != 9, v >= 12 ? (v - 11) * 14u : 0u);   // b214/b218
+    else {
+        if (v == 4) gSnapN = phxfrl::snapshot(o, gSnapReg, gSnapVal, 192);   // b214: before the FRL start touches anything
+        phxfrl::realRun(o, r, 220, v >= 3, v >= 4, v == 5);
+    }
+    gFrlStream = false;
+    gFrlTd = false;
+    p2I2cLock(gPhx, 0);
+    if (!holdBusy) OSCompareAndSwap(1, 0, &gP2Busy);
+    gFrlMode = v;
+    snprintf(gFrlBuf, sizeof gFrlBuf, "mode=%d rc=%d step=%d why=\"%s\" sink_ver=%u flags0=0x%02x cfg1=0x%02x update0=0x%02x ltp=0x%02x,0x%02x iters=%u flt_updates=%u frl_cfg=0x%08x ms=%u dmub_rc=%d ping_rc=%d gdmub_dead=%d dal_fail=%d err=%02x,%02x,%02x otg=0x%08x dig3=0x%08x",
+             v, r.rc, r.step, r.why, r.sinkVer, r.flags0, r.cfg1, r.upd, r.ltp[0], r.ltp[1], r.iters, r.flt, r.cfg9965, r.elapsedMs,
+             static_cast<int>(x.dmubRc), pr, gP2.dmub.dead, r.dalFail, r.err[0], r.err[1], r.err[2], r.otg, r.dig);
+    {
+        size_t n = strlen(gFrlBuf);
+        n += snprintf(gFrlBuf + n, sizeof gFrlBuf - n, " verified=%u mismatches=%u:", r.verified, r.mmN);
+        for (unsigned i = 0; i < r.mmN && i < 14 && n + 40 < sizeof gFrlBuf; i++)
+            n += snprintf(gFrlBuf + n, sizeof gFrlBuf - n, " %05x:%08x>%08x", r.mmReg[i], r.mmWant[i], r.mmGot[i]);
+    }
+    IOLog("PhxBringup: debug.phxfrl=%d: %s\n", v, gFrlBuf);
+    return r.rc;
+}
+// b186: the HDMI VRR packet (VTEM) on the running FRL stream; register writes only, no I2C, so the VRR range code can call it under
+// gP2Busy and scanLock. Returns 0 when sent.
+static uint32_t gVtemSends = 0;
+static int p2VtemSend(bool on, uint32_t hz, uint32_t vfront) {
+    if (!p2Up()) return -1;
+    static FrlCtx x;
+    x.e = p2Env();
+    gFrlStream = true;
+    const phxfrl::Ops o{&x, frlScdcRd, frlScdcWr, frlRegRd, frlRegWr, frlDmub, frlDelay, frlNow, frlDal};
+    phxfrl::vtemSend(o, on, hz, vfront);
+    gFrlStream = false;
+    gVtemSends++;
+    IOLog("PhxBringup: VTEM sent: VRR_EN %d, base %u Hz, vfront %u (packet 12, 0x98e7 now 0x%08x)\n", on ? 1 : 0, hz, vfront, gPhx->p2Rd(0x098e7));
+    return 0;
+}
+static int phxFrlSysctl SYSCTL_HANDLER_ARGS {
+    int v = gFrlMode;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (proc_suser(req->p)) return EPERM;
+    if (v < 1 || v > 16) return EINVAL;
+    if (!p2Up()) return ENXIO;
+    if (p2FrlStart(v, false) == -1) return EBUSY;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxfrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxFrlSysctl, "I",
+            "b173/b174 root: 1 = FRL dry run (reads only), 2 = REAL link-only FRL 12Gx4 test, 3 = REAL link + clocks + stream encoder at 4K120 with the test pattern (screen goes black or gray; reboot restores)");
+static int phxFrlStatSysctl SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    return SYSCTL_OUT(req, gFrlBuf, strlen(gFrlBuf) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxfrl_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxFrlStatSysctl, "A",
+            "b173 the last debug.phxfrl result");
+
+// b194: debug.phxfrl_audio (+ _stat): HDMI audio on the running FRL 4K120 stream (PhxFrlAudio.h, the Linux capture's sequence).
+// Root writes 1 once the 4K120 mode is up. Register writes only (no I2C, no DMUB), through phxfrl::audio::regAllowed; the EDID is
+// read first (same source rule as the pipe-0 catalog). UNTESTED on hardware; off by default, nothing runs at boot.
+#include "PhxFrlAudio.h"
+static void frlAudioRegWr(void *, uint32_t r, uint32_t v) { if (phxfrl::audio::regAllowed(r)) gPhx->p2Wr(r, v); }
+static char gFrlAudBuf[400] = "never run";
+static int p2FrlAudio(bool aif) {
+    if (!p2Up()) return -1;
+    if (!OSCompareAndSwap(0, 1, &gP2Busy)) return -1;
+    int rc = 0;
+    uint8_t edid[512] = {};
+    uint32_t edidLen = 0;
+    phxfrl::audio::Sink sink;
+    // b195: on the FRL stream the legacy DIG scan finds no lit output (-1), but the DDC1 EDID read works (the framebuffer's
+    // phx-edid-src is 0x10 on this machine): fall back to it, as phxEdidRead does with debug.phxedid_src's default.
+    const int scan = gPhx->p0ScanoutSource();
+    const uint32_t src = scan >= 0 ? static_cast<uint32_t>(scan) : 0x10u;
+    int32_t erc = -1;
+    if (gPhx->edidFetchFull(edid, &edidLen, &erc, src) != kIOReturnSuccess || erc != 0 || edidLen < 128) {
+        rc = 2; snprintf(gFrlAudBuf, sizeof gFrlAudBuf, "rc=2 EDID read failed (erc=%d len=%u), nothing written", static_cast<int>(erc), edidLen);
+    } else if (phxfrl::audio::parseEdid(edid, edidLen, sink)) {
+        rc = 3; snprintf(gFrlAudBuf, sizeof gFrlAudBuf, "rc=3 not an EDID, nothing written");
+    } else if (gFrlMode < 4) {
+        rc = 4; snprintf(gFrlAudBuf, sizeof gFrlAudBuf, "rc=4 no running FRL stream (debug.phxfrl_stat mode=%d), nothing written", gFrlMode);
+    } else {
+        static FrlCtx x;
+        const phxfrl::Ops o{&x, frlScdcRd, frlScdcWr, frlRegRd, frlAudioRegWr, frlDmub, frlDelay, frlNow, frlDal};
+        phxfrl::audio::audioOn(o, sink, aif);
+        snprintf(gFrlAudBuf, sizeof gFrlAudBuf, "rc=0 sent%s: monitor \"%s\" mfg=0x%04x product=0x%04x sads=%d spk=0x%02x; afmt5=0x%08x gc=0x%08x dig3_afmt=0x%08x",
+                 aif ? "+AIF" : "", sink.name, sink.mfg, sink.product, sink.nsad, sink.spk, gPhx->p2Rd(0x0992a), gPhx->p2Rd(0x098e5), gPhx->p2Rd(0x05870));
+    }
+    OSCompareAndSwap(1, 0, &gP2Busy);
+    IOLog("PhxBringup: debug.phxfrl_audio: %s\n", gFrlAudBuf);
+    return rc;
+}
+// b199: debug.phxfrl_audio=3 arms the audio setup for the NEXT 4K120 stream start (PhxFrl.h's gAudioHook): the EDID is read now, the plan
+// (ELD, audio clock, AFMT5, ACR; then endpoint on, packets) is written inside the stream start in Linux's order. 4 disarms.
+static phxfrl::audio::Sink gArmSink;
+static volatile UInt32 gArmed;
+static void frlAudioHook(int phase) {
+    if (!gArmed || !gPhx) return;
+    phxfrl::audio::Plan p;
+    if (phase == 0) phxfrl::audio::buildPre(gArmSink, p); else phxfrl::audio::buildPost(p);
+    for (unsigned i = 0; i < p.n; i++)
+        if (phxfrl::audio::regAllowed(p.w[i].reg)) gPhx->p2Wr(p.w[i].reg, p.w[i].val);
+    IOLog("PhxBringup: audio hook phase %d: %u writes\n", phase, p.n);
+}
+static int p2FrlAudioArm(bool arm) {
+    if (!arm) {
+        phxfrl::gAudioHook = nullptr; gArmed = 0;
+        snprintf(gFrlAudBuf, sizeof gFrlAudBuf, "disarmed");
+        return 0;
+    }
+    if (!p2Up()) return ENXIO;
+    if (!OSCompareAndSwap(0, 1, &gP2Busy)) return EBUSY;
+    uint8_t edid[512] = {};
+    uint32_t edidLen = 0;
+    int32_t erc = -1;
+    const int scan = gPhx->p0ScanoutSource();
+    const uint32_t src = scan >= 0 ? static_cast<uint32_t>(scan) : 0x10u;
+    int rc = 0;
+    if (gPhx->edidFetchFull(edid, &edidLen, &erc, src) != kIOReturnSuccess || erc != 0 || edidLen < 128) {
+        rc = 2; snprintf(gFrlAudBuf, sizeof gFrlAudBuf, "rc=2 EDID read failed (erc=%d len=%u), not armed", static_cast<int>(erc), edidLen);
+    } else if (phxfrl::audio::parseEdid(edid, edidLen, gArmSink)) {
+        rc = 3; snprintf(gFrlAudBuf, sizeof gFrlAudBuf, "rc=3 not an EDID, not armed");
+    } else {
+        gArmed = 1;
+        phxfrl::gAudioHook = frlAudioHook;
+        snprintf(gFrlAudBuf, sizeof gFrlAudBuf, "armed for the next 4K120 stream start: monitor \"%s\" mfg=0x%04x product=0x%04x sads=%d", gArmSink.name, gArmSink.mfg, gArmSink.product, gArmSink.nsad);
+    }
+    OSCompareAndSwap(1, 0, &gP2Busy);
+    IOLog("PhxBringup: debug.phxfrl_audio arm: %s\n", gFrlAudBuf);
+    return rc ? EIO : 0;
+}
+static int phxFrlAudioSysctl SYSCTL_HANDLER_ARGS {
+    (void)arg1; (void)arg2;
+    int v = 0;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (proc_suser(req->p)) return EPERM;
+    if (v < 1 || v > 4) return EINVAL;
+    if (v >= 3) return p2FrlAudioArm(v == 3);
+    if (!p2Up()) return ENXIO;
+    if (p2FrlAudio(v == 2) == -1) return EBUSY;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxfrl_audio, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxFrlAudioSysctl, "I",
+            "b194 root: 1 = send the HDMI audio setup (Azalia ELD, AFMT, ACR) on the running FRL 4K120 stream, 2 = same plus an Audio InfoFrame (b196, a guess), 3 = arm the setup for the next 4K120 stream start, 4 = disarm (b199); UNTESTED");
+static int phxFrlAudioStatSysctl SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    return SYSCTL_OUT(req, gFrlAudBuf, strlen(gFrlAudBuf) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxfrl_audio_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxFrlAudioStatSysctl, "A",
+            "b194 the last debug.phxfrl_audio result");
 
 static int phxPipe2StatSysctl SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;

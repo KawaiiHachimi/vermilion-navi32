@@ -64,7 +64,7 @@
 //
 // Table layout and contents read from AppleGFXHDA 550.1 of macOS 26.7.1 (25G241), 2026-11-24.
 //
-// Boot-args: -phxaudiooff (the plugin doesn't start), -phxaudiodbg (Lilu debug output), -phxaudiobeta (Lilu's switch
+// Boot-args: phxaudiohdmi0=1 (head 0 is HDMI, b194), -phxaudiooff (the plugin doesn't start), -phxaudiodbg (Lilu debug output), -phxaudiobeta (Lilu's switch
 // for kernels newer than the plugin allows; unverified).
 // Sysctls: debug.phxaudio_stat (read-only: the patch, the attach and the last delivered event), debug.phxaudio_match
 // (1 once the attach ran this boot), debug.phxaudio_codecinfo ("Fifth"), debug.phxaudio_event ("Sixth").
@@ -267,7 +267,11 @@ int publishFbProps() {
 			auto *h = OSDynamicCast(OSNumber, fb->getProperty("phx-head"));
 			const uint32_t head = h ? h->unsigned32BitValue() : 0;
 			if (head > 1) continue;
-			const uint32_t conn = head ? kConnHdmi : kConnDisplayPort, sig = head ? kAvSignalHdmi : kAvSignalDp;
+			// b194: boot-arg phxaudiohdmi0=1 = head 0 is an HDMI output (the 7800 XT machine: HDMI on DIG3, no DP at all).
+			uint32_t h0Hdmi = 0;
+			PE_parse_boot_argn("phxaudiohdmi0", &h0Hdmi, sizeof(h0Hdmi));
+			const bool hdmi = head || h0Hdmi;
+			const uint32_t conn = hdmi ? kConnHdmi : kConnDisplayPort, sig = hdmi ? kAvSignalHdmi : kAvSignalDp;
 			auto data = [fb](const char *k, uint32_t v) {
 				if (OSData *d = OSData::withBytes(&v, sizeof(v))) { fb->setProperty(k, d); d->release(); }
 			};
@@ -462,9 +466,72 @@ int statSysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug, OID_AUTO, phxaudio_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, statSysctl, "A",
             "VermilionAudio: whether AppleGFXHDA's controller table accepts 1002:ab30");
 
+// b198: debug.phxaudio_hda (read-only): the 1002:ab30 HDA controller's registers (GCAP, GCTL, STATESTS, INTSTS and every stream
+// descriptor that is set up), read through a fresh mapping of its BAR0. Run it twice while a sound plays: lpib moving = the DMA reads
+// the buffer. Reads only.
+char gHdaBuf[4096];
+int hdaSysctl SYSCTL_HANDLER_ARGS {
+	(void)oidp; (void)arg1; (void)arg2;
+	if (req->newptr) return EPERM;
+	int n = 0;
+	IORegistryEntry *e = findPci(0x1002, 0xab30);
+	auto *svc = e ? OSDynamicCast(IOService, e) : nullptr;
+	IOMemoryDescriptor *d = svc ? svc->getDeviceMemoryWithIndex(0) : nullptr;
+	IOMemoryMap *m = d ? d->map() : nullptr;
+	if (!m) {
+		n = snprintf(gHdaBuf, sizeof gHdaBuf, "no 1002:ab30 BAR0 mapping (pci=%d memory=%d)", e != nullptr, d != nullptr);
+	} else {
+		volatile uint8_t *b = reinterpret_cast<volatile uint8_t *>(m->getVirtualAddress());
+		const uint64_t len = m->getLength();
+		auto rd32 = [&](uint32_t o) -> uint32_t { return o + 4 <= len ? *reinterpret_cast<volatile uint32_t *>(b + o) : 0xdeadbeefu; };
+		auto rd16 = [&](uint32_t o) -> uint32_t { return o + 2 <= len ? *reinterpret_cast<volatile uint16_t *>(b + o) : 0xdeadu; };
+		const uint32_t gcap = rd16(0x00);
+		const unsigned iss = gcap >> 8 & 0xf, oss = gcap >> 12 & 0xf;
+		n = snprintf(gHdaBuf, sizeof gHdaBuf, "len=0x%llx gcap=%04x gctl=%08x statests=%04x intctl=%08x intsts=%08x iss=%u oss=%u",
+		             static_cast<unsigned long long>(len), gcap, rd32(0x08), rd16(0x0e), rd32(0x20), rd32(0x24), iss, oss);
+		for (unsigned i = 0; i < iss + oss && i < 15 && n > 0 && n < static_cast<int>(sizeof gHdaBuf) - 120; i++) {
+			const uint32_t o = 0x80 + 0x20 * i, ctl = rd32(o);
+			if ((ctl & 0xffffff) == 0 && rd32(o + 8) == 0) continue;
+			n += snprintf(gHdaBuf + n, sizeof gHdaBuf - static_cast<size_t>(n), "\nsd%u %s ctl=%06x sts=%02x lpib=%x cbl=%x lvi=%x fmt=%04x bdpl=%x",
+			              i, i < iss ? "in " : "out", ctl & 0xffffff, ctl >> 24, rd32(o + 4), rd32(o + 8), rd16(o + 0x0c), rd16(o + 0x12), rd32(o + 0x18));
+		}
+		// b200: the verbs AppleGFXHDA sent (CORB ring, read-only), oldest first, newest last
+		{
+			const uint64_t cb = static_cast<uint64_t>(rd32(0x40)) | static_cast<uint64_t>(rd32(0x44)) << 32;
+			const uint32_t wp = rd16(0x48) & 0xff, rp = rd16(0x4a) & 0xff, csz = rd16(0x4e) & 3;
+			const uint32_t entries = csz == 2 ? 256 : csz == 1 ? 16 : 2;
+			n += snprintf(gHdaBuf + n, sizeof gHdaBuf - static_cast<size_t>(n), "\ncorb base=%llx wp=%u rp=%u ctl=%02x size=%u | rirb base=%llx wp=%u | ic=%08x icis=%04x",
+			              static_cast<unsigned long long>(cb), wp, rp, rd16(0x4c) & 0xff, entries,
+			              static_cast<unsigned long long>(static_cast<uint64_t>(rd32(0x50)) | static_cast<uint64_t>(rd32(0x54)) << 32), rd16(0x58), rd32(0x60), rd16(0x68));
+			if (cb && n > 0 && n < static_cast<int>(sizeof gHdaBuf) - 1300) {
+				IOMemoryDescriptor *cd = IOMemoryDescriptor::withPhysicalAddress(cb, entries * 4, kIODirectionIn);
+				IOMemoryMap *cm = cd ? cd->map() : nullptr;
+				if (cm) {
+					volatile uint32_t *c = reinterpret_cast<volatile uint32_t *>(cm->getVirtualAddress());
+					const uint32_t cnt = entries < 128 ? entries : 128;
+					n += snprintf(gHdaBuf + n, sizeof gHdaBuf - static_cast<size_t>(n), "\nverbs (last %u, oldest first):", cnt);
+					for (uint32_t k = 0; k < cnt && n > 0 && n < static_cast<int>(sizeof gHdaBuf) - 16; k++) {
+						const uint32_t idx = (wp + 1 + entries - cnt + k) % entries;
+						n += snprintf(gHdaBuf + n, sizeof gHdaBuf - static_cast<size_t>(n), "%s%08x", k % 8 ? " " : "\n", c[idx]);
+					}
+					cm->release();
+				}
+				if (cd) cd->release();
+			}
+		}
+		m->release();
+	}
+	if (e) e->release();
+	if (n < 0) n = 0;
+	return SYSCTL_OUT(req, gHdaBuf, static_cast<size_t>(n) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxaudio_hda, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, hdaSysctl, "A",
+            "VermilionAudio b198: the 1002:ab30 HDA controller registers and stream descriptors (reads only)");
+
 void pluginStart() {
 	gMatchLock = IOLockAlloc();
 	sysctl_register_oid(&sysctl__debug_phxaudio_stat);
+	sysctl_register_oid(&sysctl__debug_phxaudio_hda);
 	if (gMatchLock) {
 		sysctl_register_oid(&sysctl__debug_phxaudio_match);
 		sysctl_register_oid(&sysctl__debug_phxaudio_codecinfo);

@@ -48,6 +48,7 @@ struct LinkCap {
     uint8_t  bpc;              // 8 or 10 (default 8 if unknown)
     uint64_t barLen;           // BAR0 aperture bytes (0 = unchecked)
     uint32_t fallbackMaxPclk;  // used when lanes/rateCode unknown (kHz)
+    bool     frl4k120;         // b180: the HDMI FRL 12G x4 4K120 timing may be listed although it is above fallbackMaxPclk
 };
 
 // A synthesized plan owns its step array, DAL clock floors, and label string so phxp0::Plan pointers remain valid.
@@ -59,6 +60,9 @@ struct DynPlan {
     Timing      timing;
     bool        isStatic;
     const phxp0::Plan *staticPlan;
+    bool        isHdr;     // b183: the HDR10 twin of an FRL entry (same timing; the switch only changes the infoframes)
+    bool        isVrr;     // b190: a variable-refresh twin (System Settings' Variable; with isHdr, the HDR twin of that): same stream, the VRR range differs
+    bool        isFrl;     // b180: 3840x2160@120 over HDMI FRL: set through phxfrl (phx_pipe2.cpp p2FrlStart), not macSet
 };
 
 struct Catalog {
@@ -125,6 +129,11 @@ inline bool timingValid(const Timing &t) {
     return true;
 }
 
+// b180: the one timing the FRL path (PhxFrlStream.h, captured from Linux) can drive: 4400x2250 total, 1188 MHz.
+inline bool isFrl4k120(const Timing &t) {
+    return t.hActive == 3840 && t.vActive == 2160 && t.hTotal == 4400 && t.vTotal == 2250 && t.refreshHz == 120 && t.pclkKhz >= 1187000u && t.pclkKhz <= 1189000u;
+}
+
 // Choose the highest bpc (10 or 8) that fits `cap`'s DP link bandwidth, or 0 if even 8 bpc exceeds the link.
 inline uint8_t selectBpc(const Timing &t, const LinkCap &cap) {
     if (!timingValid(t)) return 0;
@@ -136,7 +145,7 @@ inline uint8_t selectBpc(const Timing &t, const LinkCap &cap) {
             if (chosen == 10 && modeRequiredKbps(t.pclkKhz, 8) <= linkKbps) chosen = 8;
             else return 0;
         }
-    } else if (cap.fallbackMaxPclk && t.pclkKhz > cap.fallbackMaxPclk) {
+    } else if (cap.fallbackMaxPclk && t.pclkKhz > cap.fallbackMaxPclk && !(cap.frl4k120 && isFrl4k120(t))) {
         return 0;
     }
     if (cap.barLen) {
@@ -719,6 +728,7 @@ inline unsigned buildCatalog(const uint8_t *edid, size_t edidLen, const LinkCap 
             cat->ptrs[cat->n] = sp;
             cat->n++;
         } else if (synthesize(t, modeBpc, &slot, digShift)) {
+            slot.isFrl = cap.frl4k120 && isFrl4k120(t);
             cat->ptrs[cat->n] = &slot.plan;
             cat->n++;
         } else {
@@ -738,6 +748,22 @@ inline unsigned buildCatalog(const uint8_t *edid, size_t edidLen, const LinkCap 
             if (!statics[i] || !statics[i]->info.ready) continue;
             Timing t{};
             if (timingFromStaticPlan(*statics[i], &t)) appendTiming(t, true);
+        }
+    }
+
+    // b183: the HDR10 twin of the FRL 4K120 entry: the same timing listed twice, the second reporting HDR10 to macOS
+    // (CoreDisplay's HDR switch needs an HDR10 twin of the current mode). The re-link below fixes its pointers.
+    if (cap.frl4k120 && cat->n + 3 <= kMaxModes) {
+        for (unsigned i = 0; i < cat->n; i++) {
+            if (!cat->entries[i].isFrl || cat->entries[i].isHdr || cat->entries[i].isVrr) continue;
+            // b190: the order is what PhxAccel reads (the same timing, rank 1 = HDR10, 2 = Variable, 3 = HDR10 + Variable)
+            for (unsigned r = 1; r <= 3; r++) {
+                cat->entries[cat->n] = cat->entries[i];
+                cat->entries[cat->n].isHdr = (r == 1 || r == 3);
+                cat->entries[cat->n].isVrr = (r == 2 || r == 3);
+                cat->n++;
+            }
+            break;
         }
     }
 
@@ -781,6 +807,18 @@ inline unsigned toPublishedModes(const Catalog &cat, phxp0pub::Mode *out, unsign
         n++;
     }
     return n;
+}
+
+// b180: is this plan pointer the catalog's FRL 4K120 entry?
+inline bool isFrlPlan(const Catalog &cat, const phxp0::Plan *p) {
+    for (unsigned i = 0; i < cat.n; i++) if (cat.ptrs[i] == p && cat.entries[i].isFrl) return true;
+    return false;
+}
+// b183: 0 = not an FRL entry, 1 = the SDR 4K120 entry, 2 = its HDR10 twin; b190: 3 = the Variable twin, 4 = HDR10 + Variable
+inline int frlKind(const Catalog &cat, const phxp0::Plan *p) {
+    for (unsigned i = 0; i < cat.n; i++) if (cat.ptrs[i] == p && cat.entries[i].isFrl)
+        return cat.entries[i].isVrr ? (cat.entries[i].isHdr ? 4 : 3) : cat.entries[i].isHdr ? 2 : 1;
+    return 0;
 }
 
 // Resolve a target_hz key from phxPipe0SetMode against a Catalog:

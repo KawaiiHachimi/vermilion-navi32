@@ -60,6 +60,7 @@ OSDefineMetaClassAndStructors(PhxDisplay, IOService)
 extern "C" {   // kern/thread_call.h and kern/clock.h clash with the family headers here, so the KPIs are declared by hand
 struct thread_call *thread_call_allocate(void (*func)(void *, void *), void *param0);
 int thread_call_enter_delayed(struct thread_call *call, uint64_t deadline);
+int thread_call_cancel(struct thread_call *call);   // b224, b226
 void clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint64_t *result);
 uint64_t mach_absolute_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
@@ -884,6 +885,9 @@ public:
                     ALOG("watching for an Intel built-in panel (NMIntelFB) -> notifier %p", fIntelNote);
                 }
                 nvaccelInstallSysctl();
+#if defined(PHX_FB) || defined(NMX_ACCEL)
+                armStats(1000);   // b224: PerformanceStatistics for monitoring apps
+#endif
 #ifndef PHX_FB
                 if (getProperty("MetalPluginName")) {
                     OSObject *mp = getProperty("MetalPluginName"); if (mp) mp->retain();
@@ -903,7 +907,71 @@ public:
         }
         return r;
     }
-    virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE { ALOG("stop"); IOGraphicsAccelerator2::stop(provider); }
+    #if defined(PHX_FB) || defined(NMX_ACCEL)
+    // b224: GPU monitoring. The boot kext (PhxBringup) reads the SMU metrics table and publishes phx-gpu-* properties; this
+    // republishes them once a second as PerformanceStatistics, the dictionary monitoring apps read from IOAccelerator.
+    // Read-only: nothing is written to the GPU.
+    struct thread_call *fStatsCall = nullptr;
+    IOService *fStatsSrc = nullptr;
+    volatile int fStatsStop = 0;
+    uint32_t fStatsTicks = 0;   // b225
+    static long long statsNum(IOService *s, const char *k) {
+        OSNumber *n = OSDynamicCast(OSNumber, s->getProperty(k));
+        return n ? (long long)n->unsigned64BitValue() : -1;
+    }
+    static void statsAdd(OSDictionary *d, const char *k, long long v) {
+        if (v < 0) return;
+        OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32);
+        if (n) { d->setObject(k, n); n->release(); }
+    }
+    void armStats(uint32_t ms) {
+        if (!fStatsCall) fStatsCall = thread_call_allocate(&NVAccel::statsTick, this);
+        if (!fStatsCall) { ALOG("GPU statistics: thread_call_allocate FAILED"); return; }
+        uint64_t when = 0;
+        clock_interval_to_deadline(ms, kMillisecondScale, &when);
+        thread_call_enter_delayed(fStatsCall, when);
+    }
+    static void statsTick(void *p0, void *) {
+        NVAccel *me = (NVAccel *)p0;
+        if (!me || me != gAccel || me->fStatsStop) return;
+        if (!me->fStatsSrc) {
+            OSDictionary *m = serviceMatching("PhxBringup");
+            if (m) me->fStatsSrc = waitForMatchingService(m, 10ULL * 1000 * 1000);   // retained, like fNative
+        }
+        IOService *s = me->fStatsSrc;
+        me->setProperty("phx-stats-src", (unsigned long long)(s ? 1 : 0), 32);   // b225
+        if (s && s->getProperty("phx-gpu-temp-edge")) {
+            // b225: start from a copy of the existing dictionary so the stock counters stay
+            OSDictionary *cur = OSDynamicCast(OSDictionary, me->getProperty("PerformanceStatistics"));
+            OSDictionary *d = cur ? OSDictionary::withDictionary(cur, cur->getCount() + 12) : OSDictionary::withCapacity(12);
+            if (d) {
+                statsAdd(d, "Temperature(C)", statsNum(s, "phx-gpu-temp-edge"));
+                statsAdd(d, "Hotspot Temperature(C)", statsNum(s, "phx-gpu-temp-hotspot"));
+                statsAdd(d, "Memory Temperature(C)", statsNum(s, "phx-gpu-temp-mem"));
+                statsAdd(d, "Total Power(W)", statsNum(s, "phx-gpu-power-socket-w"));
+                statsAdd(d, "Board Power(W)", statsNum(s, "phx-gpu-power-board-w"));
+                statsAdd(d, "Core Clock(MHz)", statsNum(s, "phx-gpu-clock-gfx-mhz"));
+                statsAdd(d, "Memory Clock(MHz)", statsNum(s, "phx-gpu-clock-mem-mhz"));
+                statsAdd(d, "Device Utilization %", statsNum(s, "phx-gpu-activity-pct"));
+                statsAdd(d, "GPU Activity(%)", statsNum(s, "phx-gpu-activity-pct"));
+                statsAdd(d, "Fan Speed(%)", statsNum(s, "phx-gpu-fan-pct"));
+                me->setProperty("PerformanceStatistics", d);
+                d->release();
+                me->fStatsTicks++;   // b225
+                me->setProperty("phx-stats-ticks", (unsigned long long)me->fStatsTicks, 32);
+            }
+        }
+        me->armStats(1000);
+    }
+#endif
+    virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
+        ALOG("stop");
+#if defined(PHX_FB) || defined(NMX_ACCEL)
+        fStatsStop = 1;   // b224
+        if (fStatsCall) thread_call_cancel(fStatsCall);
+#endif
+        IOGraphicsAccelerator2::stop(provider);
+    }
     virtual IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(NVAccel, IOGraphicsAccelerator2)
@@ -1566,6 +1634,11 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
             fb->callPlatformFunction(sym, false, nullptr, nullptr, nullptr, nullptr);
             sym->release();
         }
+    if (head == 0) {   // b187: HDMI VRR: the frame is in the scan-out; PhxBringup's trigger ends the stretched frame (no-op while VRR is off)
+        static const OSSymbol *kick;   // no initializer: the kernel has no guard variables
+        if (!kick) kick = OSSymbol::withCStringNoCopy("phxVrrKick");
+        if (kick) fb->callPlatformFunction(kick, false, nullptr, nullptr, nullptr, nullptr);
+    }
     fIopVblSeq = head == 0 ? __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE) : 0;
     {
         uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);

@@ -90,6 +90,24 @@ constexpr FlipRegs flipRegs(unsigned n) {
 }
 struct Range { uint64_t lo, hi; };
 constexpr Range flipBRange(unsigned n) { return n == 0 ? Range{ 16 * kMiB, 48 * kMiB } : Range{ kHead1SlotsOff, kHead1SlotsOff + kHead1SlotBytes }; }
+// b192: head 0's frame at 4K (3840x2160x4 = 31.6 MiB) cannot take the 16-48 MiB window: B would start at 32 MiB (2 MiB aligned past A) and run
+// into the PSP ring at 48 MiB. With no head 1 (nothing uses 64-96 MiB then, see the layout above) B may take 64 MiB up to the TMR instead.
+constexpr Range flipBRangeBig() { return { 64 * kMiB, kTmrOff }; }
+constexpr uint64_t kNoB = ~0ull;
+// B's VRAM offset for head `head`, or kNoB when no window fits. aVram = A's offset, bootSize = A's boot-sized surface in bytes, barLen = the BAR's length.
+constexpr uint64_t flipBOffset(unsigned head, uint64_t aVram, uint64_t bootSize, bool head1Present, uint64_t barLen) {
+    uint64_t b = (aVram + bootSize + 0x1fffff) & ~0x1fffffull;
+    const Range w = flipBRange(head);
+    if (b < w.lo) b = w.lo;
+    if (b + bootSize <= w.hi && b + bootSize <= barLen) return b;
+    if (head == 0 && !head1Present) {
+        const Range big = flipBRangeBig();
+        uint64_t c = (aVram + bootSize + 0x1fffff) & ~0x1fffffull;
+        if (c < big.lo) c = big.lo;
+        if (c + bootSize <= big.hi && c + bootSize <= barLen) return c;
+    }
+    return kNoB;
+}
    // DCN_VM_FB_LOCATION_BASE, 16 MiB units
 // OTG_CONTROL: MASTER_EN (0) and CURRENT_MASTER_EN_STATE (16) = the timing generator runs
 constexpr bool otgRunning(uint32_t ctl) { return (ctl & 1u) && (ctl & (1u << 16)); }

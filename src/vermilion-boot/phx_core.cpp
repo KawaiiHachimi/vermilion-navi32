@@ -105,6 +105,7 @@ bool PhxBringup::start(IOService *provider) {
 void PhxBringup::stop(IOService *provider) {
     phxHotplugStop();   // b102: the hot-plug poll first (it reads MMIO and calls PhxAccel)
     phxDpWatchStop();   // b120: the DP stream watcher (it reads MMIO)
+    phxSmuMetricsStop();   // b223: the GPU monitoring read (it uses the SMU mailbox)
     cursorStop();       // b163: disable HUBP0 cursor plane if armed and release lock
     if (gIhOn)
         ihDisable();
@@ -119,6 +120,7 @@ void PhxBringup::stop(IOService *provider) {
     if (gVcnLock) { IOLockFree(gVcnLock); gVcnLock = nullptr; }
     gVcnOn = 0;
     if (gIhPowerNotifier) { gIhPowerNotifier->remove(); gIhPowerNotifier = nullptr; }
+    if (gFrlDownNotifier) { gFrlDownNotifier->remove(); gFrlDownNotifier = nullptr; }   // b213
     if (gSysctlUp) {
         sysctl_unregister_oid(&sysctl__debug_phxbos_flush); sysctl_unregister_oid(&sysctl__debug_phxwait_spin_us); sysctl_unregister_oid(&sysctl__debug_phxbo_zero); sysctl_unregister_oid(&sysctl__debug_phxgva); sysctl_unregister_oid(&sysctl__debug_phxih); sysctl_unregister_oid(&sysctl__debug_phxih_stat); sysctl_unregister_oid(&sysctl__debug_phxeopirq); sysctl_unregister_oid(&sysctl__debug_phxih_vram); sysctl_unregister_oid(&sysctl__debug_phxirq); sysctl_unregister_oid(&sysctl__debug_phxirq_stat); sysctl_unregister_oid(&sysctl__debug_phxwait_irq); sysctl_unregister_oid(&sysctl__debug_phxwait_stat); sysctl_unregister_oid(&sysctl__debug_phxwait_lat); sysctl_unregister_oid(&sysctl__debug_phxwait_irq_dl_us); sysctl_unregister_oid(&sysctl__debug_phxvcn); sysctl_unregister_oid(&sysctl__debug_phxvcn_stat); sysctl_unregister_oid(&sysctl__debug_phxmmvm); sysctl_unregister_oid(&sysctl__debug_phxmmvm_stat); sysctl_unregister_oid(&sysctl__debug_phxfaultdef); sysctl_unregister_oid(&sysctl__debug_phxfaultdef_fill); sysctl_unregister_oid(&sysctl__debug_phxfaultdef_stat); sysctl_unregister_oid(&sysctl__debug_phxrecover); sysctl_unregister_oid(&sysctl__debug_phxrecover_ms); sysctl_unregister_oid(&sysctl__debug_phxrecover_stat); sysctl_unregister_oid(&sysctl__debug_phxbo_stats); sysctl_unregister_oid(&sysctl__debug_phxwait_step_us); sysctl_unregister_oid(&sysctl__debug_phxwait_scoped); sysctl_unregister_oid(&sysctl__debug_phxwait_scoped_stat); sysctl_unregister_oid(&sysctl__debug_phxscan_latchfix); sysctl_unregister_oid(&sysctl__debug_phxscan_race_stat); sysctl_unregister_oid(&sysctl__debug_phxdal_dead); sysctl_unregister_oid(&sysctl__debug_phxdal_stat);
         sysctl_unregister_oid(&sysctl__debug_phxbos_flush_bytes);
@@ -146,6 +148,9 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phxpipe2_phase);
         sysctl_unregister_oid(&sysctl__debug_phxpipe2_det);
         sysctl_unregister_oid(&sysctl__debug_phxscdc);   // b107
+        sysctl_unregister_oid(&sysctl__debug_phxscdc_frl); sysctl_unregister_oid(&sysctl__debug_phxfrl); sysctl_unregister_oid(&sysctl__debug_phxfrl_stat); sysctl_unregister_oid(&sysctl__debug_phxfrl_audio); sysctl_unregister_oid(&sysctl__debug_phxfrl_audio_stat);   // b173, b194
+           // b171
+        sysctl_unregister_oid(&sysctl__debug_phxregdump); sysctl_unregister_oid(&sysctl__debug_phxregdump_data);   // b172
         sysctl_unregister_oid(&sysctl__debug_phxdmub_restart); sysctl_unregister_oid(&sysctl__debug_phxdmub_restart_stat);   // b109
         sysctl_unregister_oid(&sysctl__debug_phxdmub_trace_pre);
         sysctl_unregister_oid(&sysctl__debug_phxscdc_fix); sysctl_unregister_oid(&sysctl__debug_phxscdc_fix_stat);
@@ -169,8 +174,18 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phxvrr); sysctl_unregister_oid(&sysctl__debug_phxvrr_stat);   // b142
         sysctl_unregister_oid(&sysctl__debug_phxvrr_ramp); sysctl_unregister_oid(&sysctl__debug_phxvrr_floor);   // b147
         sysctl_unregister_oid(&sysctl__debug_phxp0odm_dbuf);   // b155
+        {   // b210
+            extern struct sysctl_oid sysctl__debug_phxuclk_keep_ms, sysctl__debug_phxuclk_keep_sends, sysctl__debug_phxuclk_keep_fails, sysctl__debug_phxsmu_log;
+            extern void phxUclkKeepStop();
+            phxUclkKeepStop();
+            extern struct sysctl_oid sysctl__debug_phxhdr_black_ms; extern void phxHdrBlackStop();   // b211
+            phxHdrBlackStop(); sysctl_unregister_oid(&sysctl__debug_phxhdr_black_ms);
+            extern struct sysctl_oid sysctl__debug_phxhdr_black_hold_ms; sysctl_unregister_oid(&sysctl__debug_phxhdr_black_hold_ms);   // b212
+            sysctl_unregister_oid(&sysctl__debug_phxuclk_keep_ms); sysctl_unregister_oid(&sysctl__debug_phxuclk_keep_sends);
+            sysctl_unregister_oid(&sysctl__debug_phxuclk_keep_fails); sysctl_unregister_oid(&sysctl__debug_phxsmu_log);
+        }
         sysctl_unregister_oid(&sysctl__debug_phxdpwatch); sysctl_unregister_oid(&sysctl__debug_phxdpwatch_stat); sysctl_unregister_oid(&sysctl__debug_phxdpwatch_snap);   // b120, b122
-        sysctl_unregister_oid(&sysctl__debug_phxhotplug); sysctl_unregister_oid(&sysctl__debug_phxhotplug_stat);
+        sysctl_unregister_oid(&sysctl__debug_phxhotplug); sysctl_unregister_oid(&sysctl__debug_phxhotplug_stat); sysctl_unregister_oid(&sysctl__debug_phxsmu_metrics); sysctl_unregister_oid(&sysctl__debug_phxsmu_metrics_ms); /* b223 */
         sysctl_unregister_oid(&sysctl__debug_phxcursor_stat);   // b163
         sysctl_unregister_oid(&sysctl__debug_phxpipe0_dyn); sysctl_unregister_oid(&sysctl__debug_phxpipe0_edid_modes);   // b164
         gPhx = nullptr;

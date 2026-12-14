@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template of the LaunchDaemon /Library/LaunchDaemons/local.phxaudio.plist (HDMI audio at 4K120, started at boot).
+     Replace @PHX_ROOT@ with the absolute install dir (the desktop user's ~/gpu), where phxaudio-daemon.sh and
+     audio_match.sh sit. Install: copy the template with the replacement, sudo chown root:wheel, sudo chmod 644, then
+     sudo launchctl bootstrap system /Library/LaunchDaemons/local.phxaudio.plist (or reboot). Log: @PHX_ROOT@/phxaudio.log. -->
+<plist version="1.0"><dict>
+<key>Label</key><string>local.phxaudio</string>
+<key>ProgramArguments</key><array><string>/bin/bash</string><string>@PHX_ROOT@/phxaudio-daemon.sh</string></array>
+<key>EnvironmentVariables</key><dict><key>PHX_ROOT</key><string>@PHX_ROOT@</string></dict>
+<key>RunAtLoad</key><true/><key>LaunchOnlyOnce</key><true/>
+</dict></plist>
