@@ -52,6 +52,9 @@ extern struct sysctl_oid sysctl__debug_phxpipe2, sysctl__debug_phxpipe2_stat, sy
     sysctl__debug_phxdmub_ring, sysctl__debug_phxdmub_dead, sysctl__debug_phxpipe2_head1, sysctl__debug_phxdmub_trace, sysctl__debug_phxpipe2_mode,   // b87 head1, b88 trace, b90 mode
     sysctl__debug_phxpipe2_switch, sysctl__debug_phxpipe2_switch_stat, sysctl__debug_phxpipe2_phase, sysctl__debug_phxpipe2_det,   // b91
     sysctl__debug_phxscdc,   // b107 SCDC1 (read only)
+    sysctl__debug_phxscdc_frl, sysctl__debug_phxfrl, sysctl__debug_phxfrl_stat, sysctl__debug_phxfrl_audio, sysctl__debug_phxfrl_audio_stat,   // b173, b194
+      // b171 SCDC FRL registers (read only)
+    sysctl__debug_phxregdump, sysctl__debug_phxregdump_data,   // b172 read-only register dump
     sysctl__debug_phxdmub_restart, sysctl__debug_phxdmub_restart_stat, sysctl__debug_phxdmub_trace_pre,   // b109 DMCUB restart
     sysctl__debug_phxscdc_fix, sysctl__debug_phxscdc_fix_stat,   // b109 SCDC fix
     sysctl__debug_phxdmub_regtest, sysctl__debug_phxdmub_regtest_stat,   // b111 one-write DMUB REG_SEQ test
@@ -75,6 +78,9 @@ extern struct sysctl_oid sysctl__debug_phxvrr_ramp, sysctl__debug_phxvrr_floor; 
 extern struct sysctl_oid sysctl__debug_phxp0odm_dbuf;   // b155 Linux's DRR double buffer for the whole boot, a live switch (phx_p0odm.cpp)
 extern struct sysctl_oid sysctl__debug_phxdpwatch, sysctl__debug_phxdpwatch_stat, sysctl__debug_phxdpwatch_snap;   // b120 / b122 multiport S3 step 0 (phx_dpwatch.cpp)
 static void phxDpWatchStop();   // b120, phx_dpwatch.cpp: called by stop()
+extern struct sysctl_oid sysctl__debug_phxsmu_metrics, sysctl__debug_phxsmu_metrics_ms;   // b223 GPU monitoring (phx_smumetrics.cpp)
+static void phxSmuMetricsStop();
+static void phxSmuMetricsAutostart();   /* b224, phx_smumetrics.cpp: called from newUserClient */   // b223, phx_smumetrics.cpp: called by stop()
 extern struct sysctl_oid sysctl__debug_phxcursor_stat;   // b163 HUBP0 hardware cursor (phx_cursor.cpp)
 extern struct sysctl_oid sysctl__debug_phxpipe0_dyn, sysctl__debug_phxpipe0_edid_modes;   // b164 dynamic EDID plans (phx_pipe0.cpp)
 struct phx_pipe0_setmode;
@@ -82,7 +88,7 @@ static bool p0OdmRoute(phx_pipe0_setmode *m, IOReturn *ret);   // b134, phx_p0od
 static bool p0OdmKnows(uint32_t key);   // b138 (phx_p0odm.cpp): a key of the replay set
 static void phxC3LatchPowerOn(uint32_t gpioA);   // b113, phx_pipe2.cpp: called by start() (debug.phxpoweron, gate G1)
 
-#define PHX_KEXT_BUILD 170u  // bump for every kext build; what each build changed: CHANGELOG.md (newest first)
+#define PHX_KEXT_BUILD 224u  // bump for every kext build; what each build changed: CHANGELOG.md (newest first)
 
 // The kext is ONE translation unit: the files below hold its code by function and are included here, in this
 // order (the order is the original single-file order; moving code between them must keep it). build.sh compiles
@@ -116,3 +122,5 @@ static void phxC3LatchPowerOn(uint32_t gpioA);   // b113, phx_pipe2.cpp: called 
 #include "phx_dpbretrain.cpp"   // b129
 #include "phx_p0odm.cpp"   // b131
 #include "phx_cursor.cpp"   // b163
+#include "PhxSmuMetrics.h"   // b223
+#include "phx_smumetrics.cpp"   // b223 GPU monitoring

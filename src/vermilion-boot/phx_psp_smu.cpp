@@ -266,6 +266,7 @@ uint32_t PhxBringup::smuPoll() const {
 // b75: one DAL -> PMFW mailbox transaction, the sequence of Linux dcn32_smu_send_msg_with_param(): RESP 0, ARG, MSG,
 // then poll RESP (1 = OK); its own registers, so it never interleaves with the driver mailbox; serialized by smuLock.
 static constexpr uint32_t kDalMsgReg = 0x1628A, kDalArgReg = 0x16273, kDalRespReg = 0x16274;
+int gPhxSmuLog = 0;   // b209: debug.phxsmu_log
 IOReturn PhxBringup::dalMessage(uint32_t msg, uint32_t arg, uint32_t *resp, uint32_t *argAfter) {
     if (!mmio || !smuLock)
         return kIOReturnNotReady;
@@ -291,6 +292,7 @@ IOReturn PhxBringup::dalMessage(uint32_t msg, uint32_t arg, uint32_t *resp, uint
     wreg(kDalRespReg, 0);
     wreg(kDalArgReg, arg);
     wreg(kDalMsgReg, msg);
+    if (gPhxSmuLog) IOLog("PhxBringup: b209 dal msg 0x%x arg 0x%x\n", msg, arg);
     OSAddAtomic64(1, &gDalSent);
     gDalLastMsg = msg; gDalLastArg = arg;
     uint32_t r = 0;
@@ -335,6 +337,7 @@ IOReturn PhxBringup::smuMessage(uint32_t msg, uint32_t arg, uint32_t *resp, uint
     wreg(PHX_SMU_RESP_REG, 0);
     wreg(PHX_SMU_ARG_REG, arg);
     wreg(PHX_SMU_MSG_REG, msg);
+    if (gPhxSmuLog) IOLog("PhxBringup: b209 smu msg 0x%x arg 0x%x\n", msg, arg);
     uint32_t r = smuPoll();
     *resp = r;
     *argAfter = rreg(PHX_SMU_ARG_REG);

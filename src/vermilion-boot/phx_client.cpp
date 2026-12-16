@@ -28,6 +28,9 @@ IOReturn PhxBringup::readRegs(uint32_t first, uint32_t count, uint32_t *out) {
 // ~1u = the other monitor (a second head), a valid source = that one. Marked by the property phx-edid-req.
 struct phx_pipe2_setmode;
 extern struct sysctl_oid sysctl__debug_phxpipe0_req, sysctl__debug_phxpipe0_dig, sysctl__debug_phxpipe0_key, sysctl__debug_phxpipe0_stutter;   // navi32 instrumentation
+extern struct sysctl_oid sysctl__debug_phxuclk_keep_ms, sysctl__debug_phxuclk_keep_sends, sysctl__debug_phxuclk_keep_fails, sysctl__debug_phxsmu_log;   // b210
+extern struct sysctl_oid sysctl__debug_phxhdr_black_ms;   // b211
+extern struct sysctl_oid sysctl__debug_phxhdr_black_hold_ms;   // b212
 static IOReturn phxPipe2SetModeFn(phx_pipe2_setmode *m);   // b93, phx_pipe2.cpp (PhxSwitchABI.h)
 struct phx_pipe2_gamma;
 static IOReturn phxPipe2SetGammaFn(phx_pipe2_gamma *g);    // b98, phx_gamma.cpp (PhxGamma.h)
@@ -38,6 +41,7 @@ static IOReturn phxPipe0ReplayModeFn(phx_pipe0_setmode *m, const uint32_t *dig);
 #endif
 // phx_p0odm.cpp, for PhxAccel head 0 after a landed switch; param1 = uint32_t *io for both
 static IOReturn phxScanFmtFn(uint32_t *io);   // b149: out HUBP0's scan-out format now (8 ARGB8888, 10 ARGB2101010 in HDR)
+static IOReturn phxVrrKickFn();               // b187: PhxAccel's CPU copy finished a frame: the VRR trigger ends the stretched frame
 static IOReturn phxVrrSetFn(uint32_t *io);    // b144: in bit 0 Variable / fixed, bits 8-15 the floor in Hz; out 1 = range on
 IOReturn PhxBringup::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
                                           void *param3, void *param4) {
@@ -53,6 +57,13 @@ IOReturn PhxBringup::callPlatformFunction(const OSSymbol *functionName, bool wai
 #endif
     if (functionName && functionName->isEqualTo("phxScanFmt"))
         return phxScanFmtFn(static_cast<uint32_t *>(param1));
+    if (functionName && functionName->isEqualTo("phxHdrUnblank")) {   // b212: PhxAMDFB delivered its first frame in the new scan-out format
+        extern void phxHdrUnblank();
+        phxHdrUnblank();
+        return kIOReturnSuccess;
+    }
+    if (functionName && functionName->isEqualTo("phxVrrKick"))
+        return phxVrrKickFn();
     if (functionName && functionName->isEqualTo("phxVrrSet"))
         return phxVrrSetFn(static_cast<uint32_t *>(param1));
     if (functionName && functionName->isEqualTo("phxCursorImage"))
@@ -175,6 +186,9 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxpipe2_phase);
         sysctl_register_oid(&sysctl__debug_phxpipe2_det);
         sysctl_register_oid(&sysctl__debug_phxscdc);   // b107 SCDC1
+        sysctl_register_oid(&sysctl__debug_phxscdc_frl); sysctl_register_oid(&sysctl__debug_phxfrl); sysctl_register_oid(&sysctl__debug_phxfrl_stat); sysctl_register_oid(&sysctl__debug_phxfrl_audio); sysctl_register_oid(&sysctl__debug_phxfrl_audio_stat);   // b173, b194
+          // b171
+        sysctl_register_oid(&sysctl__debug_phxregdump); sysctl_register_oid(&sysctl__debug_phxregdump_data);   // b172
         sysctl_register_oid(&sysctl__debug_phxdmub_restart); sysctl_register_oid(&sysctl__debug_phxdmub_restart_stat);   // b109
         sysctl_register_oid(&sysctl__debug_phxdmub_trace_pre);
         sysctl_register_oid(&sysctl__debug_phxscdc_fix); sysctl_register_oid(&sysctl__debug_phxscdc_fix_stat);
@@ -206,8 +220,13 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxvrr); sysctl_register_oid(&sysctl__debug_phxvrr_stat);   // b142
         sysctl_register_oid(&sysctl__debug_phxvrr_ramp); sysctl_register_oid(&sysctl__debug_phxvrr_floor);   // b147
         sysctl_register_oid(&sysctl__debug_phxp0odm_dbuf);   // b155
+        sysctl_register_oid(&sysctl__debug_phxuclk_keep_ms); sysctl_register_oid(&sysctl__debug_phxuclk_keep_sends);   // b210 (b208 keeper)
+        sysctl_register_oid(&sysctl__debug_phxuclk_keep_fails); sysctl_register_oid(&sysctl__debug_phxsmu_log);   // b210 (b209 log)
+        sysctl_register_oid(&sysctl__debug_phxhdr_black_ms);   // b211
+        sysctl_register_oid(&sysctl__debug_phxhdr_black_hold_ms);   // b212
         sysctl_register_oid(&sysctl__debug_phxdpwatch); sysctl_register_oid(&sysctl__debug_phxdpwatch_stat); sysctl_register_oid(&sysctl__debug_phxdpwatch_snap);   // b120, b122
-        sysctl_register_oid(&sysctl__debug_phxhotplug); sysctl_register_oid(&sysctl__debug_phxhotplug_stat);
+        sysctl_register_oid(&sysctl__debug_phxhotplug); sysctl_register_oid(&sysctl__debug_phxhotplug_stat); sysctl_register_oid(&sysctl__debug_phxsmu_metrics); sysctl_register_oid(&sysctl__debug_phxsmu_metrics_ms);
+        phxSmuMetricsAutostart();   /* b224 */ /* b223 */
     }
     if (type != PHXN_UC_TYPE)
         return kIOReturnBadArgument;

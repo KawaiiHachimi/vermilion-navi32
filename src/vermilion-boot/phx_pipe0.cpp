@@ -41,6 +41,7 @@
 
 #include "PhxP0Modes.h"
 #include "PhxPipe0.h"
+#include <kern/thread_call.h>
 #if PHX_PIPE_DIG == 4
 #include "PhxDynPlan.h"
 #endif
@@ -134,6 +135,10 @@ static constexpr unsigned kP0NPlansAll = sizeof kP0PlansAll / sizeof kP0PlansAll
 // b164: hybrid dynamic EDID catalog (static plans preferred when matched; arbitrary monitor EDID modes synthesized).
 static int gP0Dyn = 1;                  // debug.phxpipe0_dyn (default 1 on Navi 32; boot-arg phxpipe0_dyn=0 disables)
 static phxdyn::Catalog gP0Cat{};
+int p2FrlStart(int v, bool holdBusy);   // b180 (phx_pipe2.cpp): the HDMI FRL 12G x4 4K120 bring-up
+static int gP0Frl = 1;                  // b180 debug.phxpipe0_frl: list 3840x2160@120 (HDMI FRL) when the EDID has it; takes effect at the next publish
+static bool gP0FrlActive, gP0FrlHdr;              // b180: the output runs FRL 4K120; every other mode needs a reboot
+SYSCTL_INT(_debug, OID_AUTO, phxpipe0_frl, CTLFLAG_RW | CTLFLAG_LOCKED, &gP0Frl, 0, "b180 list the 4K120 FRL mode at the next publish (1 default)");
 static uint32_t gP0BootHeight = 1440;   // active height read from OTG0 at boot (preferred for bare-Hz lookups)
 static uint8_t  gP0LinkLanes = 0, gP0LinkRate = 0, gP0LinkBpc = 10;
 void p0SetDynBoot(int on) { gP0Dyn = on ? 1 : 0; }
@@ -235,7 +240,38 @@ static const phxp0::Plan &p0Pick(const phxp0::Env &e, const P0Fam &f, uint32_t t
     const phxp0::Plan *p = phxp0::pick(e, gP0, f.pl, f.n, targetHz);
     return p ? *p : f.q1440 ? kP0Plan1440p60 : kP0Plan60;
 }
+// b208: the UCLK pin (1218 MHz) is lost ~10 s after an HDR/SDR switch at 4K120 (measured), so while the FRL stream runs a timer re-sends it.
+static thread_call_t gUclkKeep;
+static int gUclkKeepMs = 1000;                 // debug.phxuclk_keep_ms: 0 = off
+static int gUclkKeepSends, gUclkKeepFails;
+SYSCTL_INT(_debug, OID_AUTO, phxuclk_keep_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gUclkKeepMs, 0, "b208 re-send the UCLK 1218 MHz pin every N ms while FRL 4K120 runs (0 = off)");
+SYSCTL_INT(_debug, OID_AUTO, phxuclk_keep_sends, CTLFLAG_RD | CTLFLAG_LOCKED, &gUclkKeepSends, 0, "b208 pins sent by the keeper");
+SYSCTL_INT(_debug, OID_AUTO, phxuclk_keep_fails, CTLFLAG_RD | CTLFLAG_LOCKED, &gUclkKeepFails, 0, "b208 pins the SMU did not answer OK");
+static void p0UclkKeepFire(thread_call_param_t, thread_call_param_t) {
+    if (!gPhx || !gP0FrlActive) return;
+    const int ms = gUclkKeepMs;
+    if (ms > 0) {
+        gUclkKeepSends++;
+        if (p0Smu(gPhx, 0x1b, (2u << 16) | 1218u) != 1u) gUclkKeepFails++;
+    }
+    uint64_t d;
+    clock_interval_to_deadline(ms > 0 ? static_cast<uint32_t>(ms) : 1000u, kMillisecondScale, &d);
+    if (gUclkKeep) thread_call_enter_delayed(gUclkKeep, d);
+}
+// b210: the kext stops: no timer may fire into unloaded code
+void phxUclkKeepStop() {
+    if (gUclkKeep) { thread_call_cancel_wait(gUclkKeep); thread_call_free(gUclkKeep); gUclkKeep = nullptr; }
+}
 // macSet for target_hz with the plan for OTG1's mode, the caller holds gP2Busy.
+// b213: Restart / Shut Down with the 4K120 FRL stream up: leave FRL as Linux does (phxfrl::teardown), so the TV and the PHY are
+// in a plain state when the firmware lights the next boot. Registered after the FRL start.
+static IOReturn p0FrlDownHandler(void *, void *, UInt32 type, IOService *, void *, vm_size_t) {
+    if ((type == kIOMessageSystemWillRestart || type == kIOMessageSystemWillPowerOff) && gP0FrlActive && gPhx) {
+        const int rc = p2FrlStart(8, false);
+        IOLog("PhxBringup: b213 FRL teardown at %s: rc %d\n", type == kIOMessageSystemWillRestart ? "restart" : "power off", rc);
+    }
+    return kIOReturnSuccess;
+}
 static int p0MacRun(uint32_t targetHz, phxp0::MacOut *out, const char *who, int replayDig = -1) {
     const phxp0::Env e = p0Env();
 #if PHX_PIPE_DIG == 4
@@ -247,6 +283,88 @@ static int p0MacRun(uint32_t targetHz, phxp0::MacOut *out, const char *who, int 
 #else
     const P0Fam f = p0Family(e);
     const phxp0::Plan &tg = p0Pick(e, f, targetHz);
+#endif
+#if PHX_PIPE_DIG == 4
+    if (const int fk = gP0Cat.n ? phxdyn::frlKind(gP0Cat, &tg) : 0) {
+        // b180: 3840x2160@120 over HDMI FRL: the captured sequence (PhxFrl.h), not macSet. One way: back to a TMDS mode needs a reboot.
+        // b183: fk 2 = the HDR10 twin: the same stream, only the infoframes differ (phxfrl modes 6 / 7), also while it already runs.
+        *out = phxp0::MacOut{phxp0::kRefused, 0, -1, 0, 0, false};
+        if (!e.enable || gP0.dark || gP0.halted) { strlcpy(gP0.why, "pipe-0 engine off or latched", sizeof gP0.why); return phxp0::kRefused; }
+        if (gP0FrlActive) {
+            const bool hdrWant = fk == 2 || fk == 4;   // b190: 3 / 4 are the Variable twins: the same signalling, PhxAccel's phxVrrSet turns the range on
+            if (hdrWant == gP0FrlHdr) { strlcpy(gP0.why, "FRL 4K120 already running", sizeof gP0.why); out->res = phxp0::kSame; out->curHz = 120; return phxp0::kSame; }
+            const int hr = p2FrlStart(hdrWant ? 6 : 7, true);
+            if (hr != 0) { strlcpy(gP0.why, "FRL infoframe change refused (see debug.phxfrl_stat)", sizeof gP0.why); return phxp0::kRefused; }
+            gP0FrlHdr = hdrWant;
+            // b207: the HDR / SDR switch lost the UCLK pin (uclk 96 afterwards); send it again
+            { const uint32_t pr = p0Smu(gPhx, 0x1b, (2u << 16) | 1218u); IOLog("PhxBringup: b207: UCLK re-pin after the %s switch: %s\n", hdrWant ? "HDR10" : "SDR", pr == 1u ? "OK" : "refused"); }
+            out->res = phxp0::kDone; out->curHz = 120;
+            strlcpy(gP0.why, hdrWant ? "FRL 4K120 HDR10 infoframes" : "FRL 4K120 SDR infoframes", sizeof gP0.why);
+            IOLog("PhxBringup: pipe-0 %s to 4K120 %s\n", who, hdrWant ? "HDR10" : "SDR");
+            return phxp0::kDone;
+        }
+        if (p2IoRd(gPhx, 0x03AAAu) != 0x08700f00u) { strlcpy(gP0.why, "FRL 4K120 needs the 3840x2160 desktop running first (switch to 4K60, then 4K120)", sizeof gP0.why); return phxp0::kRefused; }
+        if (p0Smu(gPhx, 0x1b, (2u << 16) | 1218u) != 1u) { strlcpy(gP0.why, "UCLK pin refused", sizeof gP0.why); return phxp0::kRefused; }
+        const int fr = p2FrlStart(4, true);
+        if (fr == 0) {
+            gP0FrlActive = true;
+            if (!gFrlDownNotifier) gFrlDownNotifier = registerPrioritySleepWakeInterest(p0FrlDownHandler, gPhx);   // b213
+            gP0FrlHdr = false;
+            if ((fk == 2 || fk == 4) && p2FrlStart(6, true) == 0) gP0FrlHdr = true;
+            gPhx->cursorReprogram();
+            // b205: HUBP0 DLG/TTU for 3840x2160@120 (Linux capture hdr120); the 4K60 desktop left its own values here.
+            p2IoWr(gPhx, 0x03AE9u, 0x02e40000u);   // HUBPREQ0_DCN_TTU_QOS_WM      (QoS high watermark 14.8 us)
+            p2IoWr(gPhx, 0x03AEAu, 0xe000789au);   // HUBPREQ0_DCN_GLOBAL_TTU_CNTL (MIN_TTU_VBLANK)
+            p2IoWr(gPhx, 0x03B03u, 0x00520010u);   // HUBPREQ0_BLANK_OFFSET_0
+            p2IoWr(gPhx, 0x03B04u, 0x0000230cu);   // HUBPREQ0_BLANK_OFFSET_1
+            p2IoWr(gPhx, 0x03B05u, 0x0000b92fu);   // HUBPREQ0_DST_DIMENSIONS      (ref cycles per line)
+            p2IoWr(gPhx, 0x03B06u, 0x00000009u);   // HUBPREQ0_DST_AFTER_SCALER
+            p2IoWr(gPhx, 0x03B1Cu, 0x00005631u);   // HUBPREQ0_REF_FREQ_TO_PIX_FREQ (refclk / 1188 MHz)
+            // b206: UCLK stays pinned at 1218 MHz (an unpin, b204, gave idle underflows at 4K120 and a lower score)
+            if (!gUclkKeep) gUclkKeep = thread_call_allocate(p0UclkKeepFire, nullptr);   // b208
+            if (gUclkKeep) { uint64_t d; clock_interval_to_deadline(1000, kMillisecondScale, &d); thread_call_enter_delayed(gUclkKeep, d); }
+            out->res = phxp0::kDone; out->curHz = 120;
+            strlcpy(gP0.why, "FRL 12G x4 4K120 running", sizeof gP0.why);
+            IOLog("PhxBringup: pipe-0 %s to 4K120: FRL up%s\n", who, gP0FrlHdr ? ", HDR10" : "");
+            return phxp0::kDone;
+        }
+        strlcpy(gP0.why, fr == 1 ? "FRL refused, nothing touched (see debug.phxfrl_stat)" : "FRL failed after the link was touched (see debug.phxfrl_stat); reboot", sizeof gP0.why);
+        out->res = fr == 1 ? phxp0::kRefused : phxp0::kDark;
+        IOLog("PhxBringup: pipe-0 %s to 4K120: FRL rc %d\n", who, fr);
+        return out->res;
+    }
+    if (gP0FrlActive) {
+        *out = phxp0::MacOut{phxp0::kRefused, 0, -1, 120, 0, false};
+        // b222: the way back to 3840x2160@60
+        bool is4k60 = false;
+        for (unsigned i = 0; i < gP0Cat.n; i++) if (gP0Cat.ptrs[i] == &tg) {
+            const auto &t = gP0Cat.entries[i].timing;
+            is4k60 = !gP0Cat.entries[i].isFrl && t.hActive == 3840 && t.vActive == 2160 && t.refreshHz == 60 && t.pclkKhz > 590000 && t.pclkKhz < 598000;
+            break;
+        }
+        if (is4k60) {
+            if (gP0FrlHdr) {
+                if (p2FrlStart(7, true) != 0) { strlcpy(gP0.why, "FRL to 4K60: HDR10 off refused (see debug.phxfrl_stat)", sizeof gP0.why); return phxp0::kRefused; }
+                gP0FrlHdr = false;
+            }
+            const int ur = p2FrlStart(9, true);
+            if (ur == 0) {
+                gP0FrlActive = false;
+                gP0FrlHdr = false;
+                gPhx->cursorReprogram();
+                *out = phxp0::MacOut{phxp0::kDone, 0, -1, 60, 0, false};
+                strlcpy(gP0.why, "4K60 TMDS restored from FRL", sizeof gP0.why);
+                IOLog("PhxBringup: pipe-0 %s: FRL -> 4K60 done\n", who);
+                return phxp0::kDone;
+            }
+            strlcpy(gP0.why, ur == 1 ? "FRL to 4K60 refused, nothing touched (see debug.phxfrl_stat)" : "FRL to 4K60 failed after the link was touched (see debug.phxfrl_stat); reboot", sizeof gP0.why);
+            *out = phxp0::MacOut{ur == 1 ? phxp0::kRefused : phxp0::kDark, 0, -1, 120, 0, false};
+            IOLog("PhxBringup: pipe-0 %s: FRL -> 4K60 rc %d\n", who, ur);
+            return out->res;
+        }
+        strlcpy(gP0.why, "FRL 4K120 running: other modes need a reboot", sizeof gP0.why);
+        return phxp0::kRefused;
+    }
 #endif
     if (replayDig >= 0) {
         const unsigned dig = static_cast<unsigned>(replayDig);
@@ -342,6 +460,7 @@ void p0PublishModes() {
     cap.rateCode = rateCode;
     cap.bpc = bpc;
     cap.barLen = gPhx->fbAperLength();
+    cap.frl4k120 = gP0Frl != 0;
     cap.fallbackMaxPclk = (hasLive && liveBoot.pclkKhz > 660000u) ? liveBoot.pclkKhz : 660000u;
 
     uint8_t edid[512] = {};

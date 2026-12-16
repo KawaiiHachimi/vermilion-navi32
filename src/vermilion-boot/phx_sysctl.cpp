@@ -224,6 +224,7 @@ static IOBufferMemoryDescriptor *gFdPage;
 static uint64_t gFdPa;
 static uint32_t gFdOns, gFdOffs, gFdKept, gFdAckTimeouts, gFdAckMaxUs;
 static IONotifier *gFdPowerNotifier;
+static IONotifier *gFrlDownNotifier;   // b213
 static int phxFaultDefSysctl SYSCTL_HANDLER_ARGS {
     int v = gFdOn;
     const int err = sysctl_handle_int(oidp, &v, 0, req);
@@ -409,6 +410,12 @@ static uint32_t gVrrRampLo = 0, gVrrRampHi = 0, gVrrRampLines = 0;     // the wi
 static uint64_t gVrrRampFrame = 0, gVrrRampNs = 0;                     // OTG0's frame count and the time at the last flip
 static bool gVrrRampPrimed = false;
 static SInt64 gVrrRampWrites = 0;
+extern int gPhxSmuLog;   // b209 (phx_psp_smu.cpp)
+int gPhxHdrBlackMs = 300;   // b211
+int gPhxHdrBlackHoldMs = 10000;   // b212
+SYSCTL_INT(_debug, OID_AUTO, phxhdr_black_hold_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gPhxHdrBlackHoldMs, 0, "b212 safety timeout (ms) of the black cover while it waits for PhxAMDFB's first frame (0 = no hold)");
+SYSCTL_INT(_debug, OID_AUTO, phxhdr_black_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gPhxHdrBlackMs, 0, "b211 ms the picture stays black while the HDR scan-out format flips (0 = off)");
+SYSCTL_INT(_debug, OID_AUTO, phxsmu_log, CTLFLAG_RW | CTLFLAG_LOCKED, &gPhxSmuLog, 0, "b209 1 = log every SMU / DAL mailbox message the kext sends");
 SYSCTL_INT(_debug, OID_AUTO, phxp0odm_active, CTLFLAG_RD | CTLFLAG_LOCKED, const_cast<int *>(&gP0OdmActive), 0, "b131 1 = flips go to HUBP0 and HUBP1 (pipe 0 on ODM 2:1)");
 static SInt64 gScanEarliestLag, gScanAcceptedForgotten, gScanReusableGhost;
 static uint32_t gScanGhost = 0xffffffffu;   // slot of the last accepted-but-forgotten flip (on screen until a later latch)
